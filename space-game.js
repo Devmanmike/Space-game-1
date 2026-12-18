@@ -1,22 +1,22 @@
-/* Space Colonizer V8.0 — Beyond the Rim (Main Engine) */
+/* Space Colonizer V9.0 — Beyond the Rim (Combat, Missions, Wrap-Around Worlds & Weather) */
 (function () {
   "use strict";
 
   const World = window.SpaceWorld;
   const AudioFX = window.SpaceAudio;
+  const SURF_SIZE = World.SURF_SIZE;
 
   const canvas = document.getElementById("gameCanvas");
   const ctx = canvas.getContext("2d");
   const radarCanvas = document.getElementById("radarCanvas");
   const rctx = radarCanvas.getContext("2d");
+  const damageVignette = document.getElementById("damageVignette");
 
   const SAVE_KEY = "space_colonizer_v8_save";
 
-  // Ship sprite (local relative path — works offline & on GitHub Pages)
   const shipImg = new Image();
   shipImg.src = "./Polish_20260516_231834569.png";
 
-  // Resize handling
   function resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     canvas.width = Math.floor(window.innerWidth * dpr);
@@ -38,6 +38,13 @@
       maxLv: 5,
       desc: "Increases ship flight, walk, and pulse-boost speed.",
       baseCost: { units: 180, ferrite: 25, carbon: 15 }
+    },
+    {
+      id: "cannon",
+      name: "Pulse Cannon",
+      maxLv: 5,
+      desc: "Boosts plasma bolt fire rate and combat damage against Pirates & Sentinels.",
+      baseCost: { units: 210, ferrite: 25, cobalt: 12 }
     },
     {
       id: "hyperdrive",
@@ -74,16 +81,20 @@
       units: 300,
       res: { ferrite: 60, carbon: 35, cobalt: 20, gold: 5 },
       warpCells: 2,
-      upgrades: { thrusters: 1, hyperdrive: 1, scanner: 1, laser: 1, shields: 1 },
+      upgrades: { thrusters: 1, cannon: 1, hyperdrive: 1, scanner: 1, laser: 1, shields: 1 },
       systemId: "sys-0",
       discoveredSystems: { "sys-0": true },
       discoveredBodies: {},
       discoveredSpecies: {},
       claimedArtifacts: {},
-      extractorsByLoc: {}, // locKey -> [{x, y, resType}]
+      extractorsByLoc: {},
       dronesCount: 0,
       totalScans: 0,
-      totalMined: 0
+      totalMined: 0,
+      piratesDestroyed: 0,
+      sentinelsDestroyed: 0,
+      activeMission: null,
+      completedMissions: {}
     };
   }
 
@@ -97,7 +108,8 @@
       if (parsed && parsed.res && parsed.upgrades) {
         state = Object.assign(createDefaultState(), parsed);
         state.res = Object.assign({ ferrite: 60, carbon: 35, cobalt: 20, gold: 5 }, parsed.res);
-        state.upgrades = Object.assign({ thrusters: 1, hyperdrive: 1, scanner: 1, laser: 1, shields: 1 }, parsed.upgrades);
+        state.upgrades = Object.assign({ thrusters: 1, cannon: 1, hyperdrive: 1, scanner: 1, laser: 1, shields: 1 }, parsed.upgrades);
+        if (!state.completedMissions) state.completedMissions = {};
       }
     } catch (e) {}
   }
@@ -111,34 +123,18 @@
 
   loadSave();
 
-  // Derived stats from upgrades
-  function getMaxCargo() {
-    return 180 + (state.upgrades.shields - 1) * 110;
-  }
-  function getTotalCargo() {
-    return Math.floor(state.res.ferrite + state.res.carbon + state.res.cobalt + state.res.gold);
-  }
-  function getMaxShield() {
-    return 100 + (state.upgrades.shields - 1) * 35;
-  }
-  function getWarpRange() {
-    return 1.6 + (state.upgrades.hyperdrive - 1) * 1.15;
-  }
-  function getScanRadius() {
-    return 520 + (state.upgrades.scanner - 1) * 210;
-  }
-  function getScanPayoutMult() {
-    return 1 + (state.upgrades.scanner - 1) * 0.45;
-  }
-  function getLaserDamage() {
-    return 2.4 + (state.upgrades.laser - 1) * 1.35;
-  }
-  function getLaserRange() {
-    return 440 + (state.upgrades.laser - 1) * 90;
-  }
-  function getYieldMult() {
-    return 1 + (state.upgrades.laser - 1) * 0.35;
-  }
+  // Derived stats
+  function getMaxCargo() { return 180 + (state.upgrades.shields - 1) * 110; }
+  function getTotalCargo() { return Math.floor(state.res.ferrite + state.res.carbon + state.res.cobalt + state.res.gold); }
+  function getMaxShield() { return 100 + (state.upgrades.shields - 1) * 35; }
+  function getWarpRange() { return 1.6 + (state.upgrades.hyperdrive - 1) * 1.15; }
+  function getScanRadius() { return 520 + (state.upgrades.scanner - 1) * 210; }
+  function getScanPayoutMult() { return 1 + (state.upgrades.scanner - 1) * 0.45; }
+  function getLaserDamage() { return 2.4 + (state.upgrades.laser - 1) * 1.35; }
+  function getLaserRange() { return 440 + (state.upgrades.laser - 1) * 90; }
+  function getYieldMult() { return 1 + (state.upgrades.laser - 1) * 0.35; }
+  function getCannonDamage() { return 18 + (state.upgrades.cannon - 1) * 8; }
+  function getCannonCooldown() { return Math.max(0.11, 0.26 - (state.upgrades.cannon - 1) * 0.032); }
 
   // =========================
   // WORLD & RUNTIME OBJECTS
@@ -162,19 +158,26 @@
   let savedSpacePos = { x: 0, y: 0 };
   let savedSurfacePos = { x: 0, y: 0 };
   let boost = false;
+  let weaponMode = "laser"; // "laser" | "pulse"
+  let cannonCd = 0;
+  let combatTimer = 0;
+  let damageFlash = 0;
   let started = false;
   let activeModal = null;
   let upgradeTab = "upgrades";
 
-  // Visual effects
   const particles = [];
   const floatTexts = [];
   const scanWaves = [];
+  const projectiles = []; // { x, y, vx, vy, fromPlayer, dmg, life, color, r }
+  const lootCrates = [];  // { x, y, units, resType, resAmt, warp, life, surface }
+
   let screenShake = 0;
   let transitionFlash = 0;
   let warpAnim = 0;
   let radarAngle = 0;
   let timeSec = 0;
+  let pirateRespawnTimer = 0;
 
   // Background parallax stars
   const bgStars = [];
@@ -188,16 +191,27 @@
     });
   }
 
-  // Ambient surface particles
-  const ambientDust = [];
-  for (let i = 0; i < 45; i++) {
-    ambientDust.push({
+  // Dynamic biome weather particles
+  const weatherDrops = [];
+  for (let i = 0; i < 72; i++) {
+    weatherDrops.push({
       x: Math.random() * 1400,
       y: Math.random() * 900,
-      vx: -12 - Math.random() * 18,
-      vy: 6 + Math.random() * 14,
-      r: 1.5 + Math.random() * 2.5
+      phase: Math.random() * Math.PI * 2,
+      size: 1.4 + Math.random() * 2.6,
+      speed: 0.65 + Math.random() * 0.9
     });
+  }
+
+  // Wrap-aware coordinate deltas
+  function relX(tx) {
+    return mode === "surface" ? World.wrapDelta(tx, player.x, SURF_SIZE) : tx - player.x;
+  }
+  function relY(ty) {
+    return mode === "surface" ? World.wrapDelta(ty, player.y, SURF_SIZE) : ty - player.y;
+  }
+  function relDist(tx, ty) {
+    return Math.hypot(relX(tx), relY(ty));
   }
 
   // Chunked asteroids in space
@@ -210,8 +224,7 @@
       const a = Math.random() * Math.PI * 2;
       drones.push({
         x: player.x + Math.cos(a) * 90,
-        y: player.y + Math.sin(a) * 90,
-        laserTarget: null
+        y: player.y + Math.sin(a) * 90
       });
     }
   }
@@ -221,6 +234,8 @@
     state.systemId = meta.id;
     currentSystem = World.generateSystem(meta);
     chunks = new Map();
+    projectiles.length = 0;
+    lootCrates.length = 0;
     mode = "space";
     landedBody = null;
     surfaceData = null;
@@ -255,6 +270,55 @@
     return state.extractorsByLoc[k];
   }
 
+  // =========================
+  // MISSIONS SYSTEM
+  // =========================
+  function acceptMission(m) {
+    state.activeMission = {
+      id: m.id,
+      systemId: m.systemId,
+      type: m.type,
+      resType: m.resType || null,
+      title: m.title,
+      desc: m.desc,
+      goal: m.goal,
+      progress: 0,
+      rewardUnits: m.rewardUnits,
+      rewardWarp: m.rewardWarp || 0,
+      rewardRes: m.rewardRes || null
+    };
+    AudioFX.click();
+    showToast("Mission Accepted: " + m.title, "green");
+    saveState();
+    updateHUD();
+  }
+
+  function advanceMission(type, amount, resType) {
+    const m = state.activeMission;
+    if (!m) return;
+    if (m.type !== type) return;
+    if (type === "mine" && m.resType && m.resType !== resType) return;
+    m.progress = Math.min(m.goal, m.progress + amount);
+    if (m.progress >= m.goal) {
+      state.units += m.rewardUnits;
+      if (m.rewardWarp) state.warpCells += m.rewardWarp;
+      if (m.rewardRes) {
+        for (const k in m.rewardRes) {
+          addResource(k, m.rewardRes[k]);
+        }
+      }
+      state.completedMissions[m.id] = true;
+      AudioFX.missionDone();
+      showToast("Mission Complete: " + m.title + " (+" + m.rewardUnits + " \u20B5!)", "gold");
+      state.activeMission = null;
+      saveState();
+    }
+    updateHUD();
+  }
+
+  // =========================
+  // ASTEROIDS & FRAGMENTATION
+  // =========================
   function generateChunk(cx, cy) {
     const key = cx + "," + cy;
     if (chunks.has(key)) return chunks.get(key);
@@ -321,8 +385,13 @@
     AudioFX.shatter();
     screenShake = Math.min(10, screenShake + 4);
 
+    // Mining near Planetary Sentinels alerts them!
+    if (mode === "surface" && surfaceData) {
+      alertNearbySentinels(a.x, a.y, 380);
+    }
+
     const splitLevel = a.splitLevel || 0;
-    const canSplit = a.r >= 15 && splitLevel < 2 && a.kind !== "flora" && a.kind !== "artifact";
+    const canSplit = a.r >= 15 && splitLevel < 2 && a.kind !== "flora" && a.kind !== "artifact" && a.kind !== "freighter";
 
     if (collection) {
       if (canSplit) {
@@ -333,8 +402,8 @@
             kind: a.kind || "mineral",
             speciesKey: a.speciesKey,
             name: a.name + " Shard",
-            x: a.x + (Math.random() - 0.5) * 32,
-            y: a.y + (Math.random() - 0.5) * 32,
+            x: World.wrapCoord(a.x + (Math.random() - 0.5) * 32),
+            y: World.wrapCoord(a.y + (Math.random() - 0.5) * 32),
             r: a.r * 0.52,
             hp: Math.round(a.maxHp * 0.45),
             maxHp: Math.round(a.maxHp * 0.45),
@@ -411,6 +480,7 @@
       state.totalMined += actual;
       if (wx !== undefined) {
         addFloatText(wx, wy, "+" + Math.round(actual) + " " + getResShort(type), getResColor(type));
+        advanceMission("mine", Math.round(actual), type);
       }
     } else if (wx !== undefined && Math.random() < 0.25) {
       addFloatText(wx, wy, "Cargo Full!", "#fb7185");
@@ -420,7 +490,7 @@
   function spawnBurst(x, y, color, count) {
     for (let i = 0; i < count; i++) {
       const a = Math.random() * Math.PI * 2;
-      const spd = 1.2 + Math.random() * 4.2;
+      const spd = 1.2 + Math.random() * 4.5;
       particles.push({
         x: x,
         y: y,
@@ -428,7 +498,7 @@
         vy: Math.sin(a) * spd,
         life: 0.45 + Math.random() * 0.45,
         maxLife: 0.9,
-        r: 1.5 + Math.random() * 3,
+        r: 1.5 + Math.random() * 3.2,
         color: color
       });
     }
@@ -451,7 +521,507 @@
   }
 
   // =========================
-  // SHIP INTERIOR MAP (Preserved & Upgraded from original index.html)
+  // COMBAT: DAMAGE, LOOT, PIRATES & SENTINELS
+  // =========================
+  function damagePlayer(amt) {
+    const resist = 1 - (state.upgrades.shields - 1) * 0.08;
+    player.shield = Math.max(0, player.shield - amt * resist);
+    combatTimer = 3.8;
+    damageFlash = 0.9;
+    screenShake = Math.min(12, screenShake + 6);
+    AudioFX.hit();
+
+    if (player.shield <= 0) {
+      // Safe emergency warp to system Space Station
+      const lostFe = Math.floor(state.res.ferrite * 0.15);
+      const lostC = Math.floor(state.res.carbon * 0.15);
+      const lostCo = Math.floor(state.res.cobalt * 0.15);
+      const lostAu = Math.floor(state.res.gold * 0.15);
+      state.res.ferrite -= lostFe;
+      state.res.carbon -= lostC;
+      state.res.cobalt -= lostCo;
+      state.res.gold -= lostAu;
+
+      mode = "space";
+      landedBody = null;
+      surfaceData = null;
+      projectiles.length = 0;
+      player.x = currentSystem.station.x + 110;
+      player.y = currentSystem.station.y + 80;
+      player.vx = 0;
+      player.vy = 0;
+      player.shield = getMaxShield();
+      transitionFlash = 1.0;
+      AudioFX.warp();
+      showToast("Shields Depleted! Emergency warp to " + currentSystem.station.name + " (-15% loose cargo)", "danger");
+      saveState();
+    }
+    updateHUD();
+  }
+
+  function alertNearbySentinels(wx, wy, radius) {
+    if (!surfaceData || !surfaceData.sentinels) return;
+    for (let i = 0; i < surfaceData.sentinels.length; i++) {
+      const s = surfaceData.sentinels[i];
+      const dx = World.wrapDelta(s.x, wx, SURF_SIZE);
+      const dy = World.wrapDelta(s.y, wy, SURF_SIZE);
+      if (Math.hypot(dx, dy) < radius && !s.alert) {
+        s.alert = true;
+        AudioFX.alert();
+        showToast("Sentinel Alert! Hostile drone engaging!", "danger");
+      }
+    }
+  }
+
+  function killPirate(pir) {
+    spawnBurst(pir.x, pir.y, "#fb7185", 26);
+    spawnBurst(pir.x, pir.y, "#fbbf24", 16);
+    AudioFX.explode();
+    screenShake = Math.min(12, screenShake + 8);
+
+    const idx = currentSystem.pirates.indexOf(pir);
+    if (idx !== -1) currentSystem.pirates.splice(idx, 1);
+
+    state.piratesDestroyed = (state.piratesDestroyed || 0) + 1;
+    const bounty = 140 + pir.tier * 65;
+    lootCrates.push({
+      x: pir.x,
+      y: pir.y,
+      units: bounty,
+      resType: Math.random() > 0.45 ? "gold" : "cobalt",
+      resAmt: 6 + pir.tier * 3,
+      warp: Math.random() > 0.72 ? 1 : 0,
+      life: 28,
+      surface: false
+    });
+    addFloatText(pir.x, pir.y - 16, "PIRATE DESTROYED!", "#fbbf24");
+    advanceMission("pirates", 1);
+    saveState();
+  }
+
+  function killSentinel(sent) {
+    spawnBurst(sent.x, sent.y, "#fb7185", 20);
+    spawnBurst(sent.x, sent.y, "#38e8ff", 14);
+    AudioFX.explode();
+    screenShake = Math.min(10, screenShake + 6);
+
+    const idx = surfaceData.sentinels.indexOf(sent);
+    if (idx !== -1) surfaceData.sentinels.splice(idx, 1);
+
+    state.sentinelsDestroyed = (state.sentinelsDestroyed || 0) + 1;
+    lootCrates.push({
+      x: sent.x,
+      y: sent.y,
+      units: 180,
+      resType: Math.random() > 0.5 ? "gold" : "cobalt",
+      resAmt: 8,
+      warp: 0,
+      life: 28,
+      surface: true
+    });
+    addFloatText(sent.x, sent.y - 14, "SENTINEL DOWN!", "#38e8ff");
+    saveState();
+  }
+
+  function updatePirates(dt, w, h) {
+    if (mode !== "space") return;
+
+    // Gradually respawn a pirate if system is empty
+    if (currentSystem.pirates.length < 2) {
+      pirateRespawnTimer += dt;
+      if (pirateRespawnTimer > 22) {
+        pirateRespawnTimer = 0;
+        const a = Math.random() * Math.PI * 2;
+        const d = 1100 + Math.random() * 500;
+        const tier = currentSystem.meta.tier || 1;
+        const hp = 55 + tier * 24;
+        currentSystem.pirates.push({
+          id: "pir-" + Date.now(),
+          name: tier >= 3 ? "Crimson Corsair" : "Pirate Raider",
+          x: player.x + Math.cos(a) * d,
+          y: player.y + Math.sin(a) * d,
+          homeX: player.x + Math.cos(a) * d,
+          homeY: player.y + Math.sin(a) * d,
+          vx: 0,
+          vy: 0,
+          angle: a + Math.PI,
+          r: 20,
+          hp: hp,
+          maxHp: hp,
+          tier: tier,
+          fireCd: 1.5,
+          telegraph: 0,
+          alert: false
+        });
+      }
+    }
+
+    for (let i = 0; i < currentSystem.pirates.length; i++) {
+      const p = currentSystem.pirates[i];
+      const dx = player.x - p.x;
+      const dy = player.y - p.y;
+      const dist = Math.hypot(dx, dy) || 1;
+
+      // Safe zone around Space Station
+      const stDist = Math.hypot(player.x - currentSystem.station.x, player.y - currentSystem.station.y);
+      const playerSafe = stDist < 240;
+
+      if (!p.alert && dist < 560 && !playerSafe && started && !activeModal) {
+        p.alert = true;
+        AudioFX.alert();
+        showToast("Warning: " + p.name + " closing in!", "danger");
+      } else if (p.alert && (dist > 950 || playerSafe)) {
+        p.alert = false;
+      }
+
+      if (p.alert && started && !activeModal) {
+        const desiredAngle = Math.atan2(dy, dx);
+        p.angle = desiredAngle;
+        const spd = 2.6 + p.tier * 0.35;
+        if (dist > 260) {
+          p.x += (dx / dist) * spd * (dt * 60);
+          p.y += (dy / dist) * spd * (dt * 60);
+        } else {
+          // Strafe orbit
+          p.x += (-dy / dist) * spd * 0.65 * (dt * 60);
+          p.y += (dx / dist) * spd * 0.65 * (dt * 60);
+        }
+
+        if (p.telegraph > 0) {
+          p.telegraph -= dt;
+          if (p.telegraph <= 0) {
+            const bSpd = 7.8 + p.tier * 0.5;
+            projectiles.push({
+              x: p.x + Math.cos(p.angle) * 20,
+              y: p.y + Math.sin(p.angle) * 20,
+              vx: Math.cos(p.angle) * bSpd,
+              vy: Math.sin(p.angle) * bSpd,
+              fromPlayer: false,
+              dmg: 10 + p.tier * 3,
+              life: 1.6,
+              color: "#fb7185",
+              r: 4.5
+            });
+            AudioFX.enemyShot();
+            p.fireCd = Math.max(0.85, 1.8 - p.tier * 0.16);
+          }
+        } else {
+          p.fireCd -= dt;
+          if (p.fireCd <= 0 && dist < 520) {
+            p.telegraph = 0.36;
+          }
+        }
+      } else {
+        // Patrol circle around home point
+        const pa = timeSec * 0.45 + i * 1.7;
+        const tx = p.homeX + Math.cos(pa) * 160;
+        const ty = p.homeY + Math.sin(pa) * 160;
+        const pdx = tx - p.x;
+        const pdy = ty - p.y;
+        const plen = Math.hypot(pdx, pdy) || 1;
+        p.x += (pdx / plen) * 1.4 * (dt * 60);
+        p.y += (pdy / plen) * 1.4 * (dt * 60);
+        p.angle = Math.atan2(pdy, pdx);
+      }
+
+      // Draw pirate ship
+      const sx = p.x - player.x + w / 2;
+      const sy = p.y - player.y + h / 2;
+      if (sx < -60 || sx > w + 60 || sy < -60 || sy > h + 60) continue;
+
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.rotate(p.angle + Math.PI / 2);
+
+      // Telegraph flash ring
+      if (p.telegraph > 0) {
+        ctx.strokeStyle = "#fb7185";
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(0, 0, p.r + 8, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Angular crimson raider hull
+      ctx.fillStyle = p.tier >= 3 ? "#be123c" : "#e11d48";
+      ctx.strokeStyle = "#fda4af";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(0, -20);
+      ctx.lineTo(16, 12);
+      ctx.lineTo(5, 7);
+      ctx.lineTo(0, 16);
+      ctx.lineTo(-5, 7);
+      ctx.lineTo(-16, 12);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Cockpit glow
+      ctx.fillStyle = "#fde047";
+      ctx.beginPath();
+      ctx.arc(0, -4, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // Health bar & label
+      ctx.fillStyle = "rgba(0,0,0,0.65)";
+      ctx.fillRect(sx - 20, sy - 30, 40, 4);
+      ctx.fillStyle = "#fb7185";
+      ctx.fillRect(sx - 20, sy - 30, 40 * Math.max(0, p.hp / p.maxHp), 4);
+      if (p.alert) {
+        ctx.fillStyle = "#fda4af";
+        ctx.font = "700 10px sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(p.name, sx, sy - 35);
+        ctx.textAlign = "left";
+      }
+    }
+  }
+
+  function updateSentinels(dt, w, h) {
+    if (mode !== "surface" || !surfaceData || !surfaceData.sentinels) return;
+
+    for (let i = 0; i < surfaceData.sentinels.length; i++) {
+      const s = surfaceData.sentinels[i];
+      const dx = World.wrapDelta(player.x, s.x, SURF_SIZE);
+      const dy = World.wrapDelta(player.y, s.y, SURF_SIZE);
+      const dist = Math.hypot(dx, dy) || 1;
+
+      if (!s.alert && dist < 210 && started && !activeModal) {
+        s.alert = true;
+        AudioFX.alert();
+        showToast("Planetary Sentinel alerted!", "danger");
+      } else if (s.alert && dist > 560) {
+        s.alert = false;
+      }
+
+      if (s.alert && started && !activeModal) {
+        s.angle = Math.atan2(dy, dx);
+        if (dist > 175) {
+          s.x = World.wrapCoord(s.x + (dx / dist) * 2.1 * (dt * 60));
+          s.y = World.wrapCoord(s.y + (dy / dist) * 2.1 * (dt * 60));
+        }
+        if (s.telegraph > 0) {
+          s.telegraph -= dt;
+          if (s.telegraph <= 0) {
+            projectiles.push({
+              x: s.x,
+              y: s.y,
+              vx: Math.cos(s.angle) * 6.8,
+              vy: Math.sin(s.angle) * 6.8,
+              fromPlayer: false,
+              dmg: 11,
+              life: 1.4,
+              color: "#fb923c",
+              r: 4
+            });
+            AudioFX.enemyShot();
+            s.fireCd = 1.6;
+          }
+        } else {
+          s.fireCd -= dt;
+          if (s.fireCd <= 0 && dist < 410) {
+            s.telegraph = 0.38;
+          }
+        }
+      } else {
+        const pa = timeSec * 0.7 + i * 2.3;
+        const tx = World.wrapCoord(s.homeX + Math.cos(pa) * 95);
+        const ty = World.wrapCoord(s.homeY + Math.sin(pa) * 95);
+        const pdx = World.wrapDelta(tx, s.x, SURF_SIZE);
+        const pdy = World.wrapDelta(ty, s.y, SURF_SIZE);
+        s.x = World.wrapCoord(s.x + pdx * 0.04);
+        s.y = World.wrapCoord(s.y + pdy * 0.04);
+        s.angle = Math.atan2(pdy, pdx);
+      }
+
+      const sx = relX(s.x) + w / 2;
+      const sy = relY(s.y) + h / 2;
+      if (sx < -60 || sx > w + 60 || sy < -60 || sy > h + 60) continue;
+
+      ctx.save();
+      ctx.translate(sx, sy);
+      if (s.telegraph > 0 || s.alert) {
+        ctx.strokeStyle = s.telegraph > 0 ? "#fb7185" : "rgba(251, 146, 60, 0.65)";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(0, 0, s.r + 7, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.fillStyle = s.alert ? "#e11d48" : "#f59e0b";
+      ctx.strokeStyle = "#fef3c7";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      for (let v = 0; v < 6; v++) {
+        const a = (v / 6) * Math.PI * 2 + timeSec;
+        const vx = Math.cos(a) * s.r;
+        const vy = Math.sin(a) * s.r;
+        if (v === 0) ctx.moveTo(vx, vy);
+        else ctx.lineTo(vx, vy);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Eye core
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(0, 0, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      if (s.hp < s.maxHp || s.alert) {
+        ctx.fillStyle = "rgba(0,0,0,0.65)";
+        ctx.fillRect(sx - 18, sy - 26, 36, 4);
+        ctx.fillStyle = "#fb923c";
+        ctx.fillRect(sx - 18, sy - 26, 36 * Math.max(0, s.hp / s.maxHp), 4);
+      }
+    }
+  }
+
+  function updateProjectilesAndLoot(dt, w, h) {
+    if (mode === "interior") return;
+
+    // Projectiles
+    for (let i = projectiles.length - 1; i >= 0; i--) {
+      const b = projectiles[i];
+      b.x += b.vx * (dt * 60);
+      b.y += b.vy * (dt * 60);
+      if (mode === "surface") {
+        b.x = World.wrapCoord(b.x);
+        b.y = World.wrapCoord(b.y);
+      }
+      b.life -= dt;
+      if (b.life <= 0) {
+        projectiles.splice(i, 1);
+        continue;
+      }
+
+      if (b.fromPlayer) {
+        let hit = false;
+        if (mode === "space") {
+          // Check pirates
+          for (let j = currentSystem.pirates.length - 1; j >= 0; j--) {
+            const p = currentSystem.pirates[j];
+            if (Math.hypot(p.x - b.x, p.y - b.y) < p.r + b.r + 4) {
+              p.hp -= b.dmg;
+              p.alert = true;
+              spawnBurst(b.x, b.y, "#fde047", 5);
+              if (p.hp <= 0) killPirate(p);
+              hit = true;
+              break;
+            }
+          }
+          // Also crack asteroids
+          if (!hit) {
+            const asts = getNearbyAsteroids();
+            for (let j = 0; j < asts.length; j++) {
+              const a = asts[j];
+              if (Math.hypot(a.x - b.x, a.y - b.y) < a.r + b.r) {
+                a.hp -= b.dmg * 0.7;
+                spawnBurst(b.x, b.y, getResColor(a.resource), 3);
+                if (a.hp <= 0) {
+                  addResource(a.resource, Math.round(a.yieldAmt * getYieldMult()), a.x, a.y);
+                  fragmentTarget(a, null);
+                }
+                hit = true;
+                break;
+              }
+            }
+          }
+        } else if (mode === "surface" && surfaceData) {
+          // Check sentinels
+          for (let j = surfaceData.sentinels.length - 1; j >= 0; j--) {
+            const s = surfaceData.sentinels[j];
+            if (Math.hypot(World.wrapDelta(s.x, b.x, SURF_SIZE), World.wrapDelta(s.y, b.y, SURF_SIZE)) < s.r + b.r + 4) {
+              s.hp -= b.dmg;
+              s.alert = true;
+              spawnBurst(b.x, b.y, "#38e8ff", 5);
+              if (s.hp <= 0) killSentinel(s);
+              hit = true;
+              break;
+            }
+          }
+        }
+        if (hit) {
+          projectiles.splice(i, 1);
+          continue;
+        }
+      } else {
+        // Enemy bolt vs player
+        if (relDist(b.x, b.y) < 22) {
+          damagePlayer(b.dmg);
+          spawnBurst(player.x, player.y, "#fb7185", 8);
+          projectiles.splice(i, 1);
+          continue;
+        }
+      }
+
+      const sx = relX(b.x) + w / 2;
+      const sy = relY(b.y) + h / 2;
+      if (sx > -20 && sx < w + 20 && sy > -20 && sy < h + 20) {
+        ctx.fillStyle = b.color;
+        ctx.beginPath();
+        ctx.arc(sx, sy, b.r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#ffffff";
+        ctx.beginPath();
+        ctx.arc(sx, sy, b.r * 0.45, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Loot crates (magnet pickup)
+    for (let i = lootCrates.length - 1; i >= 0; i--) {
+      const c = lootCrates[i];
+      if ((mode === "surface") !== c.surface) continue;
+      c.life -= dt;
+      if (c.life <= 0) {
+        lootCrates.splice(i, 1);
+        continue;
+      }
+      const dx = -relX(c.x);
+      const dy = -relY(c.y);
+      const dist = Math.hypot(dx, dy) || 1;
+      if (dist < 185) {
+        c.x += (dx / dist) * 5.2 * (dt * 60);
+        c.y += (dy / dist) * 5.2 * (dt * 60);
+        if (mode === "surface") {
+          c.x = World.wrapCoord(c.x);
+          c.y = World.wrapCoord(c.y);
+        }
+      }
+      if (dist < 30) {
+        state.units += c.units;
+        addResource(c.resType, c.resAmt, c.x, c.y);
+        if (c.warp) {
+          state.warpCells += c.warp;
+          addFloatText(c.x, c.y - 26, "+1 Warp Cell", "#a78bfa");
+        }
+        addFloatText(c.x, c.y - 12, "+" + c.units + " \u20B5", "#fbbf24");
+        AudioFX.loot();
+        lootCrates.splice(i, 1);
+        updateHUD();
+        continue;
+      }
+
+      const sx = relX(c.x) + w / 2;
+      const sy = relY(c.y) + h / 2;
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.rotate(timeSec * 2.2);
+      ctx.fillStyle = "#fbbf24";
+      ctx.fillRect(-7, -7, 14, 14);
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(-7, -7, 14, 14);
+      ctx.restore();
+    }
+  }
+
+  // =========================
+  // SHIP INTERIOR MAP
   // =========================
   const interiorWalls = [
     { x: -450, y: -300, w: 900, h: 36 },
@@ -497,10 +1067,7 @@
     for (let i = 0; i < interiorTerminals.length; i++) {
       const t = interiorTerminals[i];
       const d = Math.hypot(player.x - (t.x + t.w / 2), player.y - (t.y + t.h / 2));
-      if (d < best) {
-        best = d;
-        found = t;
-      }
+      if (d < best) { best = d; found = t; }
     }
     return best < 86 ? found : null;
   }
@@ -537,15 +1104,15 @@
   function isNearStation() {
     if (mode !== "space") return false;
     const st = currentSystem.station;
-    return Math.hypot(st.x - player.x, st.y - player.y) < st.r + 130;
+    return Math.hypot(st.x - player.x, st.y - player.y) < st.r + 135;
   }
 
-  function getNearbyArtifact() {
+  function getNearbyLandmark() {
     if (mode !== "surface" || !surfaceData) return null;
     for (let i = 0; i < surfaceData.props.length; i++) {
       const p = surfaceData.props[i];
-      if (p.kind === "artifact" && !state.claimedArtifacts[p.id]) {
-        if (Math.hypot(p.x - player.x, p.y - player.y) < 88) return p;
+      if ((p.kind === "artifact" || p.kind === "freighter") && !state.claimedArtifacts[p.id]) {
+        if (relDist(p.x, p.y) < 92) return p;
       }
     }
     return null;
@@ -558,9 +1125,12 @@
       return { label: "Exit Ship Interior [E]", run: toggleInterior };
     }
     if (mode === "surface") {
-      const art = getNearbyArtifact();
-      if (art) return { label: "Activate " + art.name + " [E]", run: function () { claimArtifact(art); } };
-      const distShip = Math.hypot(player.x, player.y);
+      const lm = getNearbyLandmark();
+      if (lm) {
+        const verb = lm.kind === "freighter" ? "Salvage " : "Activate ";
+        return { label: verb + lm.name + " [E]", run: function () { claimLandmark(lm); } };
+      }
+      const distShip = relDist(0, 0);
       if (distShip < 135) return { label: "Board & Takeoff [E]", run: toggleLanding };
       return { label: "Summon & Takeoff [E]", run: toggleLanding };
     }
@@ -584,29 +1154,35 @@
   function dockStation() {
     AudioFX.upgrade();
     player.shield = getMaxShield();
-    showToast("Docked at " + currentSystem.station.name + " — Shields Recharged & +30% Trade Bonus!", "green");
-    upgradeTab = "trade";
+    showToast("Docked at " + currentSystem.station.name + " — Shields Recharged, Missions & +30% Trade!", "green");
+    upgradeTab = "missions";
     openModal("upgrades");
   }
 
-  function claimArtifact(art) {
-    state.claimedArtifacts[art.id] = true;
-    const uBonus = Math.round(art.scanUnits * getScanPayoutMult());
+  function claimLandmark(lm) {
+    state.claimedArtifacts[lm.id] = true;
+    const uBonus = Math.round(lm.scanUnits * getScanPayoutMult());
     state.units += uBonus;
-    addResource("gold", art.yieldAmt, art.x, art.y);
-    spawnBurst(art.x, art.y, "#38e8ff", 24);
+    addResource(lm.resource || "gold", lm.yieldAmt, lm.x, lm.y);
+    if (lm.warpBonus) {
+      state.warpCells += lm.warpBonus;
+      addFloatText(lm.x, lm.y - 28, "+" + lm.warpBonus + " Warp Cell", "#a78bfa");
+    }
+    spawnBurst(lm.x, lm.y, lm.color || "#38e8ff", 24);
     AudioFX.discover();
-    showToast(art.name + ": +" + uBonus + " \u20B5 & +" + art.yieldAmt + " Au — " + art.lore, "gold");
+    alertNearbySentinels(lm.x, lm.y, 420);
+    if (lm.kind === "freighter") {
+      showToast("Salvaged " + lm.name + ": +" + uBonus + " \u20B5, +" + lm.yieldAmt + " " + getResShort(lm.resource) + (lm.warpBonus ? " & +1 Warp Cell!" : "!"), "gold");
+    } else {
+      showToast(lm.name + ": +" + uBonus + " \u20B5 & +" + lm.yieldAmt + " Au — " + lm.lore, "gold");
+    }
     saveState();
     updateHUD();
   }
 
   function toggleLanding() {
     AudioFX.unlock();
-    if (mode === "interior") {
-      toggleInterior();
-      return;
-    }
+    if (mode === "interior") { toggleInterior(); return; }
     if (mode === "space") {
       const b = getNearbyBody();
       if (!b) {
@@ -616,6 +1192,7 @@
       savedSpacePos = { x: player.x, y: player.y };
       landedBody = b;
       surfaceData = World.generatePlanetSurface(b);
+      projectiles.length = 0;
       mode = "surface";
       player.x = 0;
       player.y = 75;
@@ -633,15 +1210,17 @@
         };
         const bonus = Math.round(180 * getScanPayoutMult());
         state.units += bonus;
+        advanceMission("scan", 1);
         showToast("First Footfall on " + b.name + " (" + b.biome.label + ") +" + bonus + " \u20B5", "gold");
         AudioFX.discover();
       } else {
-        showToast("Landed on " + b.name + " (" + b.biome.label + ")", "green");
+        showToast("Landed on " + b.name + " (" + b.biome.label + " · " + b.biome.weatherName + ")", "green");
       }
       saveState();
       updateHUD();
     } else if (mode === "surface") {
       mode = "space";
+      projectiles.length = 0;
       player.x = savedSpacePos.x;
       player.y = savedSpacePos.y;
       player.vx = 0;
@@ -671,13 +1250,8 @@
       showToast("Entered Aethelred-01 Ship Interior — Walk to consoles & press E", "");
     } else {
       mode = prevModeBeforeInterior;
-      if (mode === "space") {
-        player.x = savedSpacePos.x;
-        player.y = savedSpacePos.y;
-      } else {
-        player.x = savedSurfacePos.x;
-        player.y = savedSurfacePos.y;
-      }
+      if (mode === "space") { player.x = savedSpacePos.x; player.y = savedSpacePos.y; }
+      else { player.x = savedSurfacePos.x; player.y = savedSurfacePos.y; }
       player.vx = 0;
       player.vy = 0;
       showToast("Returned to cockpit", "");
@@ -685,8 +1259,17 @@
     updateHUD();
   }
 
+  function toggleWeaponMode() {
+    AudioFX.unlock();
+    AudioFX.click();
+    weaponMode = weaponMode === "laser" ? "pulse" : "laser";
+    if (weaponMode === "pulse") AudioFX.stopLaser();
+    showToast(weaponMode === "pulse" ? "Weapon: Pulse Cannon (High Combat DPS)" : "Weapon: Mining Laser (Fast Harvesting)", "");
+    updateHUD();
+  }
+
   // =========================
-  // PULSE SCANNER (NMS Analysis Visor)
+  // PULSE SCANNER
   // =========================
   let scanCooldown = 0;
   function triggerScan() {
@@ -724,6 +1307,7 @@
       if (discoveries > 0) {
         state.units += unitsEarned;
         state.totalScans += discoveries;
+        advanceMission("scan", discoveries);
         AudioFX.discover();
         showToast("Orbital Scan: " + discoveries + " world(s) cataloged (+" + unitsEarned + " \u20B5)", "gold");
         saveState();
@@ -733,7 +1317,7 @@
     } else if (mode === "surface" && surfaceData) {
       for (let i = 0; i < surfaceData.props.length; i++) {
         const p = surfaceData.props[i];
-        const d = Math.hypot(p.x - player.x, p.y - player.y);
+        const d = relDist(p.x, p.y);
         if (d <= maxR && p.scanUnits > 0 && !state.discoveredSpecies[p.speciesKey]) {
           state.discoveredSpecies[p.speciesKey] = {
             name: p.name,
@@ -749,6 +1333,7 @@
       if (discoveries > 0) {
         state.units += unitsEarned;
         state.totalScans += discoveries;
+        advanceMission("scan", discoveries);
         AudioFX.discover();
         showToast("Analysis Visor: " + discoveries + " new specimen(s) scanned (+" + unitsEarned + " \u20B5)", "gold");
         saveState();
@@ -760,7 +1345,7 @@
   }
 
   // =========================
-  // INPUT (Desktop Keyboard/Mouse + Mobile Multi-Touch Joysticks)
+  // INPUT
   // =========================
   const keys = {};
   const moveJoy = { active: false, pointerId: null, x: 0, y: 0 };
@@ -779,10 +1364,12 @@
     if (k === "escape") { closeModal(); return; }
     if (activeModal) return;
     if (k === "q") triggerScan();
+    else if (k === "r") toggleWeaponMode();
     else if (k === "e") {
       const act = getContextAction();
       if (act) act.run();
     } else if (k === "u") { upgradeTab = "upgrades"; openModal("upgrades"); }
+    else if (k === "b") { upgradeTab = "missions"; openModal("upgrades"); }
     else if (k === "m") openModal("galaxy");
     else if (k === "l") openModal("log");
     else if (k === "i") toggleInterior();
@@ -797,17 +1384,11 @@
   window.addEventListener("keyup", function (e) {
     const k = e.key.toLowerCase();
     keys[k] = false;
-    if (k === "shift") {
-      boost = false;
-      updateHUD();
-    }
+    if (k === "shift") { boost = false; updateHUD(); }
   });
 
   canvas.addEventListener("pointermove", function (e) {
-    if (e.pointerType === "mouse") {
-      mouse.x = e.clientX;
-      mouse.y = e.clientY;
-    }
+    if (e.pointerType === "mouse") { mouse.x = e.clientX; mouse.y = e.clientY; }
   });
 
   canvas.addEventListener("pointerdown", function (e) {
@@ -845,10 +1426,7 @@
     let dy = e.clientY - cy;
     const dist = Math.hypot(dx, dy);
     const maxR = rect.width * 0.34;
-    if (dist > maxR) {
-      dx = (dx / dist) * maxR;
-      dy = (dy / dist) * maxR;
-    }
+    if (dist > maxR) { dx = (dx / dist) * maxR; dy = (dy / dist) * maxR; }
     stickEl.style.transform = "translate(" + dx + "px, " + dy + "px)";
     joy.x = dx / maxR;
     joy.y = dy / maxR;
@@ -872,16 +1450,12 @@
   });
 
   window.addEventListener("pointermove", function (e) {
-    if (moveJoy.active && e.pointerId === moveJoy.pointerId) {
-      updateJoy(moveJoy, joyMoveBase, moveStick, e);
-    }
-    if (aimJoy.active && e.pointerId === aimJoy.pointerId) {
-      updateJoy(aimJoy, joyAimBase, aimStick, e);
-    }
+    if (moveJoy.active && e.pointerId === moveJoy.pointerId) updateJoy(moveJoy, joyMoveBase, moveStick, e);
+    if (aimJoy.active && e.pointerId === aimJoy.pointerId) updateJoy(aimJoy, joyAimBase, aimStick, e);
   });
 
   // =========================
-  // MODALS: UPGRADES / CRAFT / TRADE, GALAXY MAP, DISCOVERY LOG
+  // MODALS: UPGRADES / CRAFT / MISSIONS / TRADE, GALAXY MAP, DISCOVERY LOG
   // =========================
   const modalBackdrop = document.getElementById("modalBackdrop");
   const modalTitle = document.getElementById("modalTitle");
@@ -912,9 +1486,7 @@
   function getUpgradeCost(def, lv) {
     const mult = Math.pow(1.65, lv - 1);
     const out = {};
-    for (const k in def.baseCost) {
-      out[k] = Math.round(def.baseCost[k] * mult);
-    }
+    for (const k in def.baseCost) out[k] = Math.round(def.baseCost[k] * mult);
     return out;
   }
 
@@ -950,9 +1522,10 @@
     modalBody.innerHTML = "";
 
     if (activeModal === "upgrades") {
-      modalTitle.textContent = "Ship, Multi-Tool & Craft Bay";
+      modalTitle.textContent = "Ship, Missions & Craft Bay";
       const tabs = [
         { id: "upgrades", label: "Upgrades" },
+        { id: "missions", label: "Station Missions" },
         { id: "craft", label: "Deploy & Craft" },
         { id: "trade", label: isNearStation() ? "Station Trade (+30%)" : "Quick Trade" }
       ];
@@ -960,11 +1533,7 @@
         const b = document.createElement("button");
         b.className = "tab-btn" + (upgradeTab === t.id ? " active" : "");
         b.textContent = t.label;
-        b.onclick = function () {
-          AudioFX.click();
-          upgradeTab = t.id;
-          renderModal();
-        };
+        b.onclick = function () { AudioFX.click(); upgradeTab = t.id; renderModal(); };
         modalTabs.appendChild(b);
       });
 
@@ -1002,6 +1571,50 @@
             renderModal();
           };
           foot.appendChild(ct);
+          foot.appendChild(btn);
+          card.appendChild(foot);
+          grid.appendChild(card);
+        });
+        modalBody.appendChild(grid);
+      } else if (upgradeTab === "missions") {
+        const note = document.createElement("div");
+        note.className = "upgrade-desc";
+        note.textContent =
+          "Mission Board for " + currentSystem.station.name +
+          " (Tier " + (currentSystem.meta.tier || 1) + "). Accept a contract to track it on your HUD and earn bonus Units & rare gear.";
+        modalBody.appendChild(note);
+
+        const grid = document.createElement("div");
+        grid.className = "item-grid";
+        currentSystem.missions.forEach(function (m) {
+          const isActive = state.activeMission && state.activeMission.id === m.id;
+          const isDone = !!state.completedMissions[m.id];
+          const card = document.createElement("div");
+          card.className = "upgrade-item" + (isActive ? " active-mission" : "");
+          const rewardParts = [m.rewardUnits + " \u20B5"];
+          if (m.rewardWarp) rewardParts.push("+" + m.rewardWarp + " Warp Cell");
+          if (m.rewardRes) {
+            for (const rk in m.rewardRes) rewardParts.push("+" + m.rewardRes[rk] + " " + getResShort(rk));
+          }
+          const badgeText = isDone ? "Completed" : isActive ? (state.activeMission.progress + "/" + m.goal) : "Available";
+          card.innerHTML =
+            '<div class="upgrade-head"><span class="upgrade-name">' + m.title +
+            '</span><span class="upgrade-lv' + (isDone || isActive ? " done" : "") + '">' + badgeText + "</span></div>" +
+            '<div class="upgrade-desc">' + m.desc + "</div>";
+          const foot = document.createElement("div");
+          foot.className = "upgrade-foot";
+          const rw = document.createElement("span");
+          rw.className = "cost-text";
+          rw.textContent = "Reward: " + rewardParts.join(" · ");
+          const btn = document.createElement("button");
+          btn.className = "buy-btn accept";
+          btn.textContent = isDone ? "Done" : isActive ? "Active" : "Accept";
+          btn.disabled = isDone || isActive;
+          btn.onclick = function () {
+            acceptMission(m);
+            renderModal();
+          };
+          foot.appendChild(rw);
           foot.appendChild(btn);
           card.appendChild(foot);
           grid.appendChild(card);
@@ -1165,7 +1778,7 @@
       info.className = "upgrade-desc";
       info.textContent =
         "Hyperdrive Range: " + getWarpRange().toFixed(1) + " LY (Lv " + state.upgrades.hyperdrive +
-        ") · Warp Cells: " + state.warpCells + " · Craft more Warp Cells in Upgrades > Deploy & Craft.";
+        ") · Warp Cells: " + state.warpCells + " · Higher-tier systems hold tougher pirates & bigger bounties.";
       modalBody.appendChild(info);
 
       const curMeta = currentSystem.meta;
@@ -1178,32 +1791,23 @@
         card.className = "sys-card" + (isCurrent ? " current" : "");
         card.innerHTML =
           '<div><div class="upgrade-name" style="color:' + star.color + '">' + sys.name +
+          ' <span class="badge">Tier ' + (sys.tier || 1) + "</span>" +
           (state.discoveredSystems[sys.id] ? ' <span class="badge">Explored</span>' : ' <span class="badge">Uncharted</span>') +
           '</div><div class="upgrade-desc">' + star.name + " · Distance: " + dist.toFixed(2) + " LY</div></div>";
         const btn = document.createElement("button");
         btn.className = "buy-btn warp";
-        if (isCurrent) {
-          btn.textContent = "Current System";
-          btn.disabled = true;
-        } else if (!inRange) {
-          btn.textContent = "Need Hyperdrive Lv " + Math.min(5, Math.ceil((dist - 1.6) / 1.15) + 1);
-          btn.disabled = true;
-        } else if (state.warpCells < 1) {
-          btn.textContent = "Need 1 Warp Cell";
-          btn.disabled = true;
-        } else {
+        if (isCurrent) { btn.textContent = "Current System"; btn.disabled = true; }
+        else if (!inRange) { btn.textContent = "Need Hyperdrive Lv " + Math.min(5, Math.ceil((dist - 1.6) / 1.15) + 1); btn.disabled = true; }
+        else if (state.warpCells < 1) { btn.textContent = "Need 1 Warp Cell"; btn.disabled = true; }
+        else {
           btn.textContent = "Warp (1 Cell)";
-          btn.onclick = function () {
-            state.warpCells -= 1;
-            closeModal();
-            warpToSystem(sys.id);
-          };
+          btn.onclick = function () { state.warpCells -= 1; closeModal(); warpToSystem(sys.id); };
         }
         card.appendChild(btn);
         modalBody.appendChild(card);
       });
     } else if (activeModal === "log") {
-      modalTitle.textContent = "Discovery Log";
+      modalTitle.textContent = "Discovery & Combat Log";
       const sysCount = Object.keys(state.discoveredSystems).length;
       const bodyCount = Object.keys(state.discoveredBodies).length;
       const specCount = Object.keys(state.discoveredSpecies).length;
@@ -1215,7 +1819,9 @@
         '<div class="upgrade-item"><div class="upgrade-name">Star Systems</div><div class="upgrade-lv">' + sysCount + " / " + galaxySystems.length + "</div></div>" +
         '<div class="upgrade-item"><div class="upgrade-name">Worlds Cataloged</div><div class="upgrade-lv">' + bodyCount + "</div></div>" +
         '<div class="upgrade-item"><div class="upgrade-name">Flora & Minerals</div><div class="upgrade-lv">' + specCount + "</div></div>" +
-        '<div class="upgrade-item"><div class="upgrade-name">Ancient Artifacts</div><div class="upgrade-lv">' + artCount + "</div></div>";
+        '<div class="upgrade-item"><div class="upgrade-name">Relics & Wrecks</div><div class="upgrade-lv">' + artCount + "</div></div>" +
+        '<div class="upgrade-item"><div class="upgrade-name">Pirates Destroyed</div><div class="upgrade-lv">' + (state.piratesDestroyed || 0) + "</div></div>" +
+        '<div class="upgrade-item"><div class="upgrade-name">Sentinels Downed</div><div class="upgrade-lv">' + (state.sentinelsDestroyed || 0) + "</div></div>";
       modalBody.appendChild(stats);
 
       const heading = document.createElement("div");
@@ -1272,7 +1878,6 @@
     const ox = w / 2 - cur.gx * scale;
     const oy = h / 2 - cur.gy * scale;
 
-    // Warp range circle
     g.strokeStyle = "rgba(167, 139, 250, 0.35)";
     g.setLineDash([5, 5]);
     g.beginPath();
@@ -1280,7 +1885,6 @@
     g.stroke();
     g.setLineDash([]);
 
-    // Star nodes
     galaxySystems.forEach(function (sys) {
       const sx = ox + sys.gx * scale;
       const sy = oy + sys.gy * scale;
@@ -1326,8 +1930,8 @@
       mode === "interior"
         ? "Ship Interior · Aethelred-01"
         : mode === "surface" && landedBody
-        ? landedBody.name + " · " + landedBody.biome.label + " Surface"
-        : currentSystem.star.name + " · Deep Space";
+        ? landedBody.name + " · " + landedBody.biome.label + " · " + landedBody.biome.weatherName
+        : currentSystem.star.name + " · Tier " + (currentSystem.meta.tier || 1);
     document.getElementById("locSub").textContent = sub;
 
     document.getElementById("valUnits").textContent = Math.floor(state.units);
@@ -1342,8 +1946,25 @@
     document.getElementById("shieldFill").style.width = shPct + "%";
     document.getElementById("cargoFill").style.width = cgPct + "%";
 
+    // Mission Tracker HUD
+    const mt = document.getElementById("missionTracker");
+    if (state.activeMission && started) {
+      const m = state.activeMission;
+      mt.classList.add("show");
+      document.getElementById("mtTitle").textContent = m.title;
+      document.getElementById("mtDesc").textContent = m.desc;
+      document.getElementById("mtProg").textContent = m.progress + "/" + m.goal;
+      document.getElementById("mtFill").style.width = Math.min(100, (m.progress / m.goal) * 100) + "%";
+    } else {
+      mt.classList.remove("show");
+    }
+
     const boostBtn = document.getElementById("btnBoost");
     boostBtn.classList.toggle("active", boost);
+
+    const wBtn = document.getElementById("btnWeapon");
+    wBtn.classList.toggle("pulse", weaponMode === "pulse");
+    wBtn.innerHTML = (weaponMode === "pulse" ? "Pulse" : "Laser") + ' <span class="kbd-hint">R</span>';
 
     const landBtn = document.getElementById("btnLand");
     const act = getContextAction();
@@ -1376,6 +1997,7 @@
       mode === "interior" ? "INTERIOR" : mode === "surface" ? "SURFACE" : "ORBITAL";
     document.getElementById("joyAimBase").style.display = mode === "interior" ? "none" : "block";
     document.getElementById("btnScan").style.display = mode === "interior" ? "none" : "inline-flex";
+    document.getElementById("btnWeapon").style.display = mode === "interior" ? "none" : "inline-flex";
     document.getElementById("btnBoost").style.display = mode === "interior" ? "none" : "inline-flex";
   }
 
@@ -1392,20 +2014,15 @@
     AudioFX.unlock();
     AudioFX.takeoff();
     document.getElementById("titleOverlay").classList.add("hidden");
-    showToast("Welcome aboard Aethelred-01! Press Q to Scan or fly toward Terra Nova.", "green");
+    showToast("Welcome aboard Aethelred-01! Press Q to Scan, R for Pulse Cannon, or B for Station Missions.", "green");
     updateHUD();
   });
 
-  document.getElementById("btnUpgrades").addEventListener("click", function () {
-    upgradeTab = "upgrades";
-    openModal("upgrades");
-  });
-  document.getElementById("btnGalaxy").addEventListener("click", function () {
-    openModal("galaxy");
-  });
-  document.getElementById("btnLog").addEventListener("click", function () {
-    openModal("log");
-  });
+  document.getElementById("btnUpgrades").addEventListener("click", function () { upgradeTab = "upgrades"; openModal("upgrades"); });
+  document.getElementById("btnMissions").addEventListener("click", function () { upgradeTab = "missions"; openModal("upgrades"); });
+  document.getElementById("missionTracker").addEventListener("click", function () { upgradeTab = "missions"; openModal("upgrades"); });
+  document.getElementById("btnGalaxy").addEventListener("click", function () { openModal("galaxy"); });
+  document.getElementById("btnLog").addEventListener("click", function () { openModal("log"); });
   document.getElementById("btnInterior").addEventListener("click", toggleInterior);
   document.getElementById("btnMute").addEventListener("click", function () {
     const m = AudioFX.setMuted(!AudioFX.isMuted());
@@ -1414,6 +2031,7 @@
   document.getElementById("btnFS").addEventListener("click", toggleFullscreen);
 
   document.getElementById("btnScan").addEventListener("click", triggerScan);
+  document.getElementById("btnWeapon").addEventListener("click", toggleWeaponMode);
   document.getElementById("btnBoost").addEventListener("click", function () {
     AudioFX.unlock();
     boost = !boost;
@@ -1431,7 +2049,7 @@
   });
 
   // =========================
-  // LASER & DRONES LOGIC
+  // WEAPONS (MINING LASER & PULSE CANNON) + DRONES
   // =========================
   function distToSegment(px, py, x1, y1, x2, y2) {
     const dx = x2 - x1;
@@ -1442,7 +2060,7 @@
     return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
   }
 
-  function updateAndDrawLaser(dt) {
+  function updateAndDrawWeapons(dt) {
     if (mode === "interior" || activeModal || !started) {
       AudioFX.stopLaser();
       return;
@@ -1453,8 +2071,6 @@
       AudioFX.stopLaser();
       return;
     }
-
-    AudioFX.startLaser(mode === "surface");
 
     const sx = window.innerWidth / 2;
     const sy = window.innerHeight / 2;
@@ -1476,23 +2092,71 @@
 
     player.angle = Math.atan2(dy, dx);
 
+    // Pulse Cannon Mode
+    if (weaponMode === "pulse") {
+      AudioFX.stopLaser();
+      if (cannonCd <= 0) {
+        cannonCd = getCannonCooldown();
+        const bSpd = 12.5;
+        projectiles.push({
+          x: player.x + dx * 24,
+          y: player.y + dy * 24,
+          vx: dx * bSpd,
+          vy: dy * bSpd,
+          fromPlayer: true,
+          dmg: getCannonDamage(),
+          life: 1.0,
+          color: "#38e8ff",
+          r: 4.5
+        });
+        AudioFX.pulseShot();
+      }
+      return;
+    }
+
+    // Mining Laser Mode (mines resources AND damages pirates/sentinels!)
+    AudioFX.startLaser(mode === "surface");
+
     const maxLen = getLaserRange();
     let hitDist = maxLen;
     let hitObj = null;
-    const targets = mode === "surface" && surfaceData ? surfaceData.props : getNearbyAsteroids();
+    let hitKind = "prop"; // "prop" | "pirate" | "sentinel"
 
+    // Check enemies first
+    if (mode === "space") {
+      for (let i = 0; i < currentSystem.pirates.length; i++) {
+        const p = currentSystem.pirates[i];
+        const tx = p.x - player.x + sx;
+        const ty = p.y - player.y + sy;
+        const d = distToSegment(tx, ty, sx, sy, sx + dx * maxLen, sy + dy * maxLen);
+        if (d < p.r + 6) {
+          const dd = Math.hypot(tx - sx, ty - sy);
+          if (dd < hitDist) { hitDist = dd; hitObj = p; hitKind = "pirate"; }
+        }
+      }
+    } else if (mode === "surface" && surfaceData) {
+      for (let i = 0; i < surfaceData.sentinels.length; i++) {
+        const s = surfaceData.sentinels[i];
+        const tx = relX(s.x) + sx;
+        const ty = relY(s.y) + sy;
+        const d = distToSegment(tx, ty, sx, sy, sx + dx * maxLen, sy + dy * maxLen);
+        if (d < s.r + 6) {
+          const dd = Math.hypot(tx - sx, ty - sy);
+          if (dd < hitDist) { hitDist = dd; hitObj = s; hitKind = "sentinel"; }
+        }
+      }
+    }
+
+    const targets = mode === "surface" && surfaceData ? surfaceData.props : getNearbyAsteroids();
     for (let i = 0; i < targets.length; i++) {
       const t = targets[i];
-      if (t.kind === "artifact") continue;
-      const tx = t.x - player.x + sx;
-      const ty = t.y - player.y + sy;
+      if (t.kind === "artifact" || t.kind === "freighter") continue;
+      const tx = relX(t.x) + sx;
+      const ty = relY(t.y) + sy;
       const d = distToSegment(tx, ty, sx, sy, sx + dx * maxLen, sy + dy * maxLen);
       if (d < t.r + 4) {
         const dd = Math.hypot(tx - sx, ty - sy);
-        if (dd < hitDist) {
-          hitDist = dd;
-          hitObj = t;
-        }
+        if (dd < hitDist) { hitDist = dd; hitObj = t; hitKind = "prop"; }
       }
     }
 
@@ -1500,20 +2164,36 @@
     const ey = sy + dy * hitDist;
 
     if (hitObj) {
-      hitObj.hp -= getLaserDamage() * (dt * 60);
-      if (Math.random() < 0.45) {
-        spawnBurst(player.x + dx * hitDist, player.y + dy * hitDist, getResColor(hitObj.resource), 1);
-      }
-      if (hitObj.hp <= 0) {
-        const yieldAmt = Math.round((hitObj.yieldAmt || 6) * getYieldMult());
-        addResource(hitObj.resource || "ferrite", yieldAmt, hitObj.x, hitObj.y);
-        if (mode === "surface") fragmentTarget(hitObj, surfaceData.props);
-        else fragmentTarget(hitObj, null);
-        updateHUD();
+      if (hitKind === "pirate") {
+        hitObj.hp -= getLaserDamage() * 0.72 * (dt * 60);
+        hitObj.alert = true;
+        if (Math.random() < 0.4) spawnBurst(hitObj.x, hitObj.y, "#fb7185", 1);
+        if (hitObj.hp <= 0) killPirate(hitObj);
+      } else if (hitKind === "sentinel") {
+        hitObj.hp -= getLaserDamage() * 0.72 * (dt * 60);
+        hitObj.alert = true;
+        if (Math.random() < 0.4) spawnBurst(hitObj.x, hitObj.y, "#38e8ff", 1);
+        if (hitObj.hp <= 0) killSentinel(hitObj);
+      } else {
+        hitObj.hp -= getLaserDamage() * (dt * 60);
+        if (Math.random() < 0.45) {
+          spawnBurst(
+            mode === "surface" ? World.wrapCoord(player.x + dx * hitDist) : player.x + dx * hitDist,
+            mode === "surface" ? World.wrapCoord(player.y + dy * hitDist) : player.y + dy * hitDist,
+            getResColor(hitObj.resource),
+            1
+          );
+        }
+        if (hitObj.hp <= 0) {
+          const yieldAmt = Math.round((hitObj.yieldAmt || 6) * getYieldMult());
+          addResource(hitObj.resource || "ferrite", yieldAmt, hitObj.x, hitObj.y);
+          if (mode === "surface") fragmentTarget(hitObj, surfaceData.props);
+          else fragmentTarget(hitObj, null);
+          updateHUD();
+        }
       }
     }
 
-    // Draw glowing beam
     ctx.save();
     ctx.lineCap = "round";
     ctx.strokeStyle = mode === "surface" ? "rgba(52, 211, 153, 0.35)" : "rgba(251, 113, 133, 0.35)";
@@ -1551,37 +2231,37 @@
       let best = 650;
       for (let j = 0; j < targets.length; j++) {
         const t = targets[j];
-        if (t.kind === "artifact") continue;
-        const dist = Math.hypot(t.x - d.x, t.y - d.y);
-        if (dist < best) {
-          best = dist;
-          target = t;
-        }
+        if (t.kind === "artifact" || t.kind === "freighter") continue;
+        const ddx = mode === "surface" ? World.wrapDelta(t.x, d.x, SURF_SIZE) : t.x - d.x;
+        const ddy = mode === "surface" ? World.wrapDelta(t.y, d.y, SURF_SIZE) : t.y - d.y;
+        const dist = Math.hypot(ddx, ddy);
+        if (dist < best) { best = dist; target = t; }
       }
 
       if (!target) {
-        // Orbit player smoothly
         const oa = timeSec * 1.4 + i * 2.1;
         const gx = player.x + Math.cos(oa) * 95;
         const gy = player.y + Math.sin(oa) * 95;
-        d.x += (gx - d.x) * 0.04;
-        d.y += (gy - d.y) * 0.04;
+        d.x += (mode === "surface" ? World.wrapDelta(gx, d.x, SURF_SIZE) : gx - d.x) * 0.05;
+        d.y += (mode === "surface" ? World.wrapDelta(gy, d.y, SURF_SIZE) : gy - d.y) * 0.05;
+        if (mode === "surface") { d.x = World.wrapCoord(d.x); d.y = World.wrapCoord(d.y); }
         continue;
       }
 
-      const dx = target.x - d.x;
-      const dy = target.y - d.y;
+      const dx = mode === "surface" ? World.wrapDelta(target.x, d.x, SURF_SIZE) : target.x - d.x;
+      const dy = mode === "surface" ? World.wrapDelta(target.y, d.y, SURF_SIZE) : target.y - d.y;
       const len = Math.hypot(dx, dy) || 1;
       if (len > 190) {
         d.x += (dx / len) * 3.1 * (dt * 60);
         d.y += (dy / len) * 3.1 * (dt * 60);
+        if (mode === "surface") { d.x = World.wrapCoord(d.x); d.y = World.wrapCoord(d.y); }
       } else {
         target.hp -= 0.45 * (dt * 60);
         ctx.strokeStyle = "#fb923c";
         ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.moveTo(d.x - player.x + sx0, d.y - player.y + sy0);
-        ctx.lineTo(target.x - player.x + sx0, target.y - player.y + sy0);
+        ctx.moveTo(relX(d.x) + sx0, relY(d.y) + sy0);
+        ctx.lineTo(relX(target.x) + sx0, relY(target.y) + sy0);
         ctx.stroke();
 
         if (target.hp <= 0) {
@@ -1600,7 +2280,6 @@
     ctx.fillStyle = "#04070f";
     ctx.fillRect(0, 0, w, h);
 
-    // Nebula glows
     const neb = currentSystem.star.nebula;
     const g1 = ctx.createRadialGradient(w * 0.25, h * 0.3, 20, w * 0.25, h * 0.3, w * 0.65);
     g1.addColorStop(0, neb[0]);
@@ -1614,11 +2293,10 @@
     ctx.fillStyle = g2;
     ctx.fillRect(0, 0, w, h);
 
-    // Parallax stars
     for (let i = 0; i < bgStars.length; i++) {
       const s = bgStars[i];
-      let sx = ((s.x - player.x * s.depth) % w + w) % w;
-      let sy = ((s.y - player.y * s.depth) % h + h) % h;
+      const sx = ((s.x - player.x * s.depth) % w + w) % w;
+      const sy = ((s.y - player.y * s.depth) % h + h) % h;
       const alpha = 0.45 + 0.45 * Math.sin(timeSec * 2 + s.twinkle);
       ctx.fillStyle = "rgba(225, 240, 255, " + alpha.toFixed(2) + ")";
       if (warpAnim > 0.05) {
@@ -1641,7 +2319,6 @@
     const sy = b.y - player.y + h / 2;
     if (sx < -b.r * 2.5 || sx > w + b.r * 2.5 || sy < -b.r * 2.5 || sy > h + b.r * 2.5) return;
 
-    // Back ring half
     if (b.hasRings) {
       ctx.save();
       ctx.translate(sx, sy);
@@ -1654,7 +2331,6 @@
       ctx.restore();
     }
 
-    // Atmosphere halo
     const atmo = ctx.createRadialGradient(sx, sy, b.r * 0.85, sx, sy, b.r * 1.32);
     atmo.addColorStop(0, b.biome.atmo);
     atmo.addColorStop(1, "rgba(0,0,0,0)");
@@ -1663,7 +2339,6 @@
     ctx.arc(sx, sy, b.r * 1.32, 0, Math.PI * 2);
     ctx.fill();
 
-    // Planet sphere with lighting gradient
     const grad = ctx.createRadialGradient(sx - b.r * 0.35, sy - b.r * 0.35, b.r * 0.12, sx, sy, b.r);
     grad.addColorStop(0, b.color2);
     grad.addColorStop(0.65, b.color);
@@ -1673,7 +2348,6 @@
     ctx.arc(sx, sy, b.r, 0, Math.PI * 2);
     ctx.fill();
 
-    // Subtle cloud/biome bands clipped to sphere
     ctx.save();
     ctx.beginPath();
     ctx.arc(sx, sy, b.r, 0, Math.PI * 2);
@@ -1683,7 +2357,6 @@
     ctx.fillRect(sx - b.r, sy + b.r * 0.18, b.r * 2, b.r * 0.12);
     ctx.restore();
 
-    // Front ring half
     if (b.hasRings) {
       ctx.save();
       ctx.translate(sx, sy);
@@ -1696,7 +2369,6 @@
       ctx.restore();
     }
 
-    // Label
     const disc = !!state.discoveredBodies[b.id];
     ctx.fillStyle = "#eef6ff";
     ctx.font = "700 13px sans-serif";
@@ -1723,7 +2395,6 @@
     ctx.arc(0, 0, st.r * 0.72, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Spokes & octagonal core
     for (let i = 0; i < 4; i++) {
       const a = (i * Math.PI) / 2;
       ctx.beginPath();
@@ -1743,7 +2414,7 @@
     ctx.fillStyle = "#fbbf24";
     ctx.font = "700 12px sans-serif";
     ctx.textAlign = "center";
-    ctx.fillText(st.name + " (Trade +30%)", sx, sy - st.r - 8);
+    ctx.fillText(st.name + " (Missions & Trade)", sx, sy - st.r - 8);
     ctx.textAlign = "left";
   }
 
@@ -1791,12 +2462,18 @@
           color: state.discoveredBodies[p.id] ? "#34d399" : "#38e8ff"
         });
       }
+      for (let i = 0; i < currentSystem.pirates.length; i++) {
+        const pir = currentSystem.pirates[i];
+        if (Math.hypot(pir.x - player.x, pir.y - player.y) < 1500) {
+          markers.push({ x: pir.x, y: pir.y, label: "Pirate", color: "#fb7185" });
+        }
+      }
     } else if (mode === "surface" && surfaceData) {
       markers.push({ x: 0, y: 0, label: "Aethelred-01", color: "#fbbf24" });
       for (let i = 0; i < surfaceData.props.length; i++) {
         const p = surfaceData.props[i];
-        if (p.kind === "artifact" && !state.claimedArtifacts[p.id]) {
-          markers.push({ x: p.x, y: p.y, label: p.name, color: "#38e8ff" });
+        if ((p.kind === "artifact" || p.kind === "freighter") && !state.claimedArtifacts[p.id]) {
+          markers.push({ x: p.x, y: p.y, label: p.name, color: p.kind === "freighter" ? "#fb923c" : "#38e8ff" });
         }
       }
     }
@@ -1804,8 +2481,8 @@
     const pad = 42;
     for (let i = 0; i < markers.length; i++) {
       const m = markers[i];
-      const dx = m.x - player.x;
-      const dy = m.y - player.y;
+      const dx = relX(m.x);
+      const dy = relY(m.y);
       const sx = dx + w / 2;
       const sy = dy + h / 2;
       if (sx > pad && sx < w - pad && sy > pad + 45 && sy < h - pad) continue;
@@ -1835,20 +2512,84 @@
     }
   }
 
+  function drawBiomeWeather(w, h, dt, biome) {
+    const kind = biome.weatherKind || "fireflies";
+    const swell = 0.75 + 0.35 * Math.sin(timeSec * 0.35);
+
+    for (let i = 0; i < weatherDrops.length; i++) {
+      const d = weatherDrops[i];
+      if (kind === "snow") {
+        d.x = ((d.x - 28 * d.speed * swell * dt) % w + w) % w;
+        d.y = ((d.y + 42 * d.speed * swell * dt) % h + h) % h;
+        ctx.fillStyle = biome.particleColor;
+        ctx.beginPath();
+        ctx.arc(d.x + Math.sin(timeSec * 2 + d.phase) * 4, d.y, d.size, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (kind === "sand") {
+        d.x = ((d.x - 135 * d.speed * swell * dt) % w + w) % w;
+        d.y = ((d.y + 32 * d.speed * dt) % h + h) % h;
+        ctx.strokeStyle = biome.particleColor;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(d.x, d.y);
+        ctx.lineTo(d.x + 18 * d.speed, d.y - 4);
+        ctx.stroke();
+      } else if (kind === "ash") {
+        d.x = ((d.x + Math.sin(timeSec + d.phase) * 18 * dt) % w + w) % w;
+        d.y = ((d.y - 38 * d.speed * swell * dt) % h + h) % h;
+        ctx.fillStyle = i % 3 === 0 ? "rgba(253, 224, 71, 0.85)" : biome.particleColor;
+        ctx.beginPath();
+        ctx.arc(d.x, d.y, d.size * 0.9, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (kind === "spores") {
+        d.x = ((d.x + Math.cos(timeSec * 0.8 + d.phase) * 14 * dt) % w + w) % w;
+        d.y = ((d.y - 16 * d.speed * dt) % h + h) % h;
+        ctx.fillStyle = biome.particleColor;
+        ctx.beginPath();
+        ctx.arc(d.x, d.y, d.size * 1.15, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (kind === "glitch") {
+        d.x = ((d.x + (i % 2 === 0 ? 22 : -22) * d.speed * dt) % w + w) % w;
+        d.y = ((d.y + 18 * d.speed * dt) % h + h) % h;
+        ctx.strokeStyle = i % 2 === 0 ? "rgba(56, 232, 255, 0.55)" : biome.particleColor;
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(d.x, d.y, d.size * 2.2, d.size * 2.2);
+      } else {
+        // Paradise luminous fireflies & gentle rain
+        d.x = ((d.x - 18 * d.speed * dt) % w + w) % w;
+        d.y = ((d.y + 26 * d.speed * dt) % h + h) % h;
+        if (i % 3 === 0) {
+          ctx.strokeStyle = "rgba(147, 225, 255, 0.28)";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(d.x, d.y);
+          ctx.lineTo(d.x + 4, d.y - 11);
+          ctx.stroke();
+        } else {
+          const glow = 0.4 + 0.5 * Math.sin(timeSec * 3 + d.phase);
+          ctx.fillStyle = "rgba(134, 255, 198, " + glow.toFixed(2) + ")";
+          ctx.beginPath();
+          ctx.arc(d.x, d.y, d.size * 0.9, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+  }
+
   function drawSurface(w, h, dt) {
     const biome = landedBody.biome;
     ctx.fillStyle = biome.ground;
     ctx.fillRect(0, 0, w, h);
 
-    const ox = w / 2 - player.x;
-    const oy = h / 2 - player.y;
-
-    // Terrain patches
+    // Terrain patches (wrap-around!)
     ctx.fillStyle = biome.groundPatch;
     for (let i = 0; i < surfaceData.patches.length; i++) {
       const p = surfaceData.patches[i];
+      const sx = relX(p.x) + w / 2;
+      const sy = relY(p.y) + h / 2;
+      if (sx < -240 || sx > w + 240 || sy < -240 || sy > h + 240) continue;
       ctx.save();
-      ctx.translate(p.x + ox, p.y + oy);
+      ctx.translate(sx, sy);
       ctx.rotate(p.rot);
       ctx.beginPath();
       ctx.ellipse(0, 0, p.rx, p.ry, 0, 0, Math.PI * 2);
@@ -1856,13 +2597,16 @@
       ctx.restore();
     }
 
-    // Pools / lava / ice lakes
+    // Pools / lakes
     ctx.fillStyle = biome.poolColor;
     ctx.globalAlpha = 0.45;
     for (let i = 0; i < surfaceData.pools.length; i++) {
       const p = surfaceData.pools[i];
+      const sx = relX(p.x) + w / 2;
+      const sy = relY(p.y) + h / 2;
+      if (sx < -200 || sx > w + 200 || sy < -200 || sy > h + 200) continue;
       ctx.save();
-      ctx.translate(p.x + ox, p.y + oy);
+      ctx.translate(sx, sy);
       ctx.rotate(p.rot);
       ctx.beginPath();
       ctx.ellipse(0, 0, p.rx, p.ry, 0, 0, Math.PI * 2);
@@ -1871,33 +2615,37 @@
     }
     ctx.globalAlpha = 1;
 
-    // Landing pad & Parked Aethelred-01 ship at (0,0)
-    ctx.strokeStyle = "rgba(56, 232, 255, 0.35)";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(ox, oy, 54, 0, Math.PI * 2);
-    ctx.stroke();
-
-    ctx.save();
-    ctx.translate(ox, oy);
-    if (shipImg.complete && shipImg.naturalWidth > 0) {
-      ctx.drawImage(shipImg, -36, -36, 72, 72);
-    } else {
-      ctx.fillStyle = "#38e8ff";
+    // Parked Aethelred-01 ship at (0, 0) wrapped
+    const shipSx = relX(0) + w / 2;
+    const shipSy = relY(0) + h / 2;
+    if (shipSx > -120 && shipSx < w + 120 && shipSy > -120 && shipSy < h + 120) {
+      ctx.strokeStyle = "rgba(56, 232, 255, 0.35)";
+      ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.moveTo(0, -24);
-      ctx.lineTo(18, 20);
-      ctx.lineTo(-18, 20);
-      ctx.closePath();
-      ctx.fill();
-    }
-    ctx.restore();
+      ctx.arc(shipSx, shipSy, 54, 0, Math.PI * 2);
+      ctx.stroke();
 
-    // Surface props (Flora, Minerals, Artifacts)
+      ctx.save();
+      ctx.translate(shipSx, shipSy);
+      if (shipImg.complete && shipImg.naturalWidth > 0) {
+        ctx.drawImage(shipImg, -36, -36, 72, 72);
+      } else {
+        ctx.fillStyle = "#38e8ff";
+        ctx.beginPath();
+        ctx.moveTo(0, -24);
+        ctx.lineTo(18, 20);
+        ctx.lineTo(-18, 20);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Surface props (Flora, Minerals, Artifacts, Crashed Freighters)
     for (let i = 0; i < surfaceData.props.length; i++) {
       const p = surfaceData.props[i];
-      const sx = p.x + ox;
-      const sy = p.y + oy;
+      const sx = relX(p.x) + w / 2;
+      const sy = relY(p.y) + h / 2;
       if (sx < -80 || sx > w + 80 || sy < -80 || sy > h + 80) continue;
 
       if (p.kind === "artifact") {
@@ -1918,6 +2666,25 @@
         ctx.closePath();
         ctx.fill();
         ctx.restore();
+      } else if (p.kind === "freighter") {
+        const claimed = !!state.claimedArtifacts[p.id];
+        ctx.save();
+        ctx.translate(sx, sy);
+        ctx.rotate(-0.35);
+        ctx.fillStyle = claimed ? "#334155" : "#475569";
+        ctx.strokeStyle = claimed ? "#64748b" : "#fb923c";
+        ctx.lineWidth = 2.5;
+        ctx.fillRect(-p.r, -p.r * 0.55, p.r * 2, p.r * 1.1);
+        ctx.strokeRect(-p.r, -p.r * 0.55, p.r * 2, p.r * 1.1);
+        // Distress beacon pulse
+        if (!claimed) {
+          ctx.strokeStyle = "rgba(251, 146, 60, " + (0.4 + 0.5 * Math.sin(timeSec * 5)).toFixed(2) + ")";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(0, 0, p.r + 8 + Math.sin(timeSec * 4) * 4, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.restore();
       } else if (p.kind === "flora") {
         ctx.fillStyle = p.color;
         ctx.beginPath();
@@ -1928,7 +2695,6 @@
         ctx.arc(sx - p.r * 0.25, sy - p.r * 0.25, p.r * 0.35, 0, Math.PI * 2);
         ctx.fill();
       } else {
-        // Mineral cluster
         ctx.fillStyle = p.color;
         ctx.beginPath();
         ctx.moveTo(sx, sy - p.r);
@@ -1940,15 +2706,13 @@
         ctx.fill();
       }
 
-      // Unscanned indicator diamond
       if (p.scanUnits > 0 && !state.discoveredSpecies[p.speciesKey]) {
         ctx.strokeStyle = "rgba(56, 232, 255, 0.7)";
         ctx.lineWidth = 1.5;
         ctx.strokeRect(sx - 5, sy - p.r - 14, 10, 10);
       }
 
-      // HP bar when damaged
-      if (p.hp < p.maxHp && p.kind !== "artifact") {
+      if (p.hp < p.maxHp && p.kind !== "artifact" && p.kind !== "freighter") {
         ctx.fillStyle = "rgba(0,0,0,0.6)";
         ctx.fillRect(sx - p.r, sy - p.r - 10, p.r * 2, 4);
         ctx.fillStyle = "#34d399";
@@ -1956,16 +2720,8 @@
       }
     }
 
-    // Ambient biome particles (snow, spores, ash)
-    ctx.fillStyle = biome.particleColor;
-    for (let i = 0; i < ambientDust.length; i++) {
-      const d = ambientDust[i];
-      d.x = ((d.x + d.vx * dt) % w + w) % w;
-      d.y = ((d.y + d.vy * dt) % h + h) % h;
-      ctx.beginPath();
-      ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
-      ctx.fill();
-    }
+    updateSentinels(dt, w, h);
+    drawBiomeWeather(w, h, dt, biome);
   }
 
   function drawInterior(w, h) {
@@ -1975,34 +2731,24 @@
     ctx.save();
     ctx.translate(w / 2 - player.x, h / 2 - player.y);
 
-    // Hull floor
     ctx.fillStyle = "#111b2e";
     ctx.fillRect(-450, -300, 900, 600);
 
-    // Subtle deck grid
     ctx.strokeStyle = "rgba(56, 232, 255, 0.06)";
     ctx.lineWidth = 1;
     for (let x = -450; x <= 450; x += 50) {
-      ctx.beginPath();
-      ctx.moveTo(x, -300);
-      ctx.lineTo(x, 300);
-      ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x, -300); ctx.lineTo(x, 300); ctx.stroke();
     }
     for (let y = -300; y <= 300; y += 50) {
-      ctx.beginPath();
-      ctx.moveTo(-450, y);
-      ctx.lineTo(450, y);
-      ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(-450, y); ctx.lineTo(450, y); ctx.stroke();
     }
 
-    // Walls
     ctx.fillStyle = "#334155";
     for (let i = 0; i < interiorWalls.length; i++) {
       const wl = interiorWalls[i];
       ctx.fillRect(wl.x, wl.y, wl.w, wl.h);
     }
 
-    // Room labels
     for (let i = 0; i < interiorRooms.length; i++) {
       const rm = interiorRooms[i];
       ctx.fillStyle = "rgba(255,255,255,0.65)";
@@ -2013,7 +2759,6 @@
       ctx.fillText(rm.sub, rm.x, rm.y + 16);
     }
 
-    // Interactive terminals
     for (let i = 0; i < interiorTerminals.length; i++) {
       const t = interiorTerminals[i];
       ctx.fillStyle = t.color;
@@ -2023,7 +2768,6 @@
       ctx.fillText(t.label, t.x - 10, t.y - 8);
     }
 
-    // Player explorer
     ctx.fillStyle = "#38e8ff";
     ctx.beginPath();
     ctx.arc(player.x, player.y, 14, 0, Math.PI * 2);
@@ -2044,7 +2788,6 @@
     const cy = rh / 2;
     rctx.clearRect(0, 0, rw, rh);
 
-    // Rings
     rctx.strokeStyle = "rgba(56, 232, 255, 0.2)";
     rctx.lineWidth = 1;
     for (let i = 1; i <= 3; i++) {
@@ -2053,7 +2796,6 @@
       rctx.stroke();
     }
 
-    // Sweep line
     radarAngle = (radarAngle + 0.03) % (Math.PI * 2);
     rctx.strokeStyle = "rgba(56, 232, 255, 0.45)";
     rctx.beginPath();
@@ -2069,28 +2811,30 @@
       return;
     }
 
-    const scale = mode === "surface" ? 0.045 : 0.024;
+    const scale = mode === "surface" ? 0.048 : 0.024;
     const items = mode === "surface" && surfaceData ? surfaceData.props : getNearbyAsteroids();
 
     for (let i = 0; i < items.length; i++) {
       const a = items[i];
-      const rx = (a.x - player.x) * scale;
-      const ry = (a.y - player.y) * scale;
+      const rx = relX(a.x) * scale;
+      const ry = relY(a.y) * scale;
       if (Math.hypot(rx, ry) < 72) {
-        rctx.fillStyle = a.kind === "artifact" ? "#38e8ff" : a.kind === "flora" ? "#34d399" : "#94a3b8";
-        rctx.fillRect(cx + rx - 1, cy + ry - 1, a.kind === "artifact" ? 4 : 2, a.kind === "artifact" ? 4 : 2);
+        rctx.fillStyle =
+          a.kind === "freighter" ? "#fb923c" :
+          a.kind === "artifact" ? "#38e8ff" :
+          a.kind === "flora" ? "#34d399" : "#94a3b8";
+        const sz = a.kind === "artifact" || a.kind === "freighter" ? 4 : 2;
+        rctx.fillRect(cx + rx - sz / 2, cy + ry - sz / 2, sz, sz);
       }
     }
 
     if (mode === "space") {
-      // Space station
       const stx = (currentSystem.station.x - player.x) * scale;
       const sty = (currentSystem.station.y - player.y) * scale;
       if (Math.hypot(stx, sty) < 72) {
         rctx.fillStyle = "#fbbf24";
         rctx.fillRect(cx + stx - 3, cy + sty - 3, 6, 6);
       }
-      // Planets
       const bodies = getAllSpaceBodies();
       for (let i = 0; i < bodies.length; i++) {
         const b = bodies[i];
@@ -2103,7 +2847,18 @@
           rctx.fill();
         }
       }
-      // Black holes
+      // Pirates on radar (red blips)
+      for (let i = 0; i < currentSystem.pirates.length; i++) {
+        const pir = currentSystem.pirates[i];
+        const rx = (pir.x - player.x) * scale;
+        const ry = (pir.y - player.y) * scale;
+        if (Math.hypot(rx, ry) < 72) {
+          rctx.fillStyle = "#fb7185";
+          rctx.beginPath();
+          rctx.arc(cx + rx, cy + ry, 3, 0, Math.PI * 2);
+          rctx.fill();
+        }
+      }
       for (let i = 0; i < currentSystem.blackholes.length; i++) {
         const bh = currentSystem.blackholes[i];
         const rx = (bh.x - player.x) * scale;
@@ -2115,17 +2870,28 @@
           rctx.fill();
         }
       }
-    } else {
-      // Parked ship marker on surface radar
-      const sx = (0 - player.x) * scale;
-      const sy = (0 - player.y) * scale;
+    } else if (surfaceData) {
+      // Parked ship marker
+      const sx = relX(0) * scale;
+      const sy = relY(0) * scale;
       if (Math.hypot(sx, sy) < 72) {
         rctx.fillStyle = "#fbbf24";
         rctx.fillRect(cx + sx - 3, cy + sy - 3, 6, 6);
       }
+      // Sentinels on surface radar
+      for (let i = 0; i < surfaceData.sentinels.length; i++) {
+        const s = surfaceData.sentinels[i];
+        const rx = relX(s.x) * scale;
+        const ry = relY(s.y) * scale;
+        if (Math.hypot(rx, ry) < 72) {
+          rctx.fillStyle = "#fb7185";
+          rctx.beginPath();
+          rctx.arc(cx + rx, cy + ry, 3, 0, Math.PI * 2);
+          rctx.fill();
+        }
+      }
     }
 
-    // Player dot
     rctx.fillStyle = "#ffffff";
     rctx.beginPath();
     rctx.arc(cx, cy, 3.2, 0, Math.PI * 2);
@@ -2145,17 +2911,23 @@
     timeSec += dt;
 
     if (scanCooldown > 0) scanCooldown = Math.max(0, scanCooldown - dt);
+    if (cannonCd > 0) cannonCd = Math.max(0, cannonCd - dt);
+    if (combatTimer > 0) combatTimer = Math.max(0, combatTimer - dt);
+    if (damageFlash > 0) {
+      damageFlash = Math.max(0, damageFlash - dt * 2.8);
+      damageVignette.style.opacity = damageFlash.toFixed(2);
+    }
     if (screenShake > 0) screenShake = Math.max(0, screenShake - dt * 18);
     if (transitionFlash > 0) transitionFlash = Math.max(0, transitionFlash - dt * 1.9);
     if (warpAnim > 0) warpAnim = Math.max(0, warpAnim - dt * 1.1);
 
-    // Passive shield regen
+    // Out-of-combat shield regen
     const maxSh = getMaxShield();
-    if (player.shield < maxSh) {
-      player.shield = Math.min(maxSh, player.shield + 4 * dt);
+    if (combatTimer <= 0 && player.shield < maxSh) {
+      player.shield = Math.min(maxSh, player.shield + 7 * dt);
     }
 
-    // Update orbiting moons
+    // Orbiting moons
     if (currentSystem) {
       for (let i = 0; i < currentSystem.planets.length; i++) {
         const p = currentSystem.planets[i];
@@ -2168,7 +2940,7 @@
       }
     }
 
-    // Movement input
+    // Movement
     if (started && !activeModal) {
       let mx = moveJoy.x;
       let my = moveJoy.y;
@@ -2178,10 +2950,7 @@
       if (keys["d"] || keys["arrowright"]) mx += 1;
 
       const mag = Math.hypot(mx, my);
-      if (mag > 1) {
-        mx /= mag;
-        my /= mag;
-      }
+      if (mag > 1) { mx /= mag; my /= mag; }
 
       const speedMult = 1 + (state.upgrades.thrusters - 1) * 0.22;
 
@@ -2199,11 +2968,16 @@
         player.x += player.vx * (dt * 60);
         player.y += player.vy * (dt * 60);
 
+        // Seamless wrap-around on planet surfaces!
+        if (mode === "surface") {
+          player.x = World.wrapCoord(player.x);
+          player.y = World.wrapCoord(player.y);
+        }
+
         if (Math.hypot(mx, my) > 0.08 && !aimJoy.holding && !mouse.down) {
           player.angle = Math.atan2(my, mx);
         }
 
-        // Thruster exhaust particles in space
         if (mode === "space" && (Math.hypot(player.vx, player.vy) > 1.2 || boost) && Math.random() < (boost ? 0.85 : 0.4)) {
           const backX = player.x - Math.cos(player.angle) * 28;
           const backY = player.y - Math.sin(player.angle) * 28;
@@ -2219,7 +2993,6 @@
           });
         }
 
-        // Black hole gravity & singularity warp
         if (mode === "space") {
           const resist = 1 - (state.upgrades.shields - 1) * 0.12;
           for (let i = 0; i < currentSystem.blackholes.length; i++) {
@@ -2232,7 +3005,6 @@
               player.y += dy * 0.0014 * resist * (dt * 60);
             }
             if (dist < b.r * 0.58) {
-              // Singularity warp to a different random star system!
               const others = galaxySystems.filter(function (s) { return s.id !== currentSystem.meta.id; });
               const pick = others[Math.floor(Math.random() * others.length)];
               player.shield = Math.max(20, player.shield - 25 * resist);
@@ -2251,7 +3023,7 @@
       addResource(exts[i].resType || "ferrite", 0.35 * dt);
     }
 
-    // Render scene
+    // Render
     const w = window.innerWidth;
     const h = window.innerHeight;
     ctx.save();
@@ -2270,7 +3042,6 @@
       for (let i = 0; i < bodies.length; i++) drawPlanetBody(bodies[i], w, h);
       drawSpaceStation(w, h);
 
-      // Asteroids
       const asts = getNearbyAsteroids();
       for (let i = 0; i < asts.length; i++) {
         const a = asts[i];
@@ -2304,14 +3075,15 @@
           ctx.fillRect(sx - a.r, sy - a.r - 10, a.r * 2 * Math.max(0, a.hp / a.maxHp), 4);
         }
       }
+
+      updatePirates(dt, w, h);
     }
 
-    // Extractors & Drones (space & surface)
     if (mode !== "interior") {
       for (let i = 0; i < exts.length; i++) {
         const ex = exts[i];
-        const sx = ex.x - player.x + w / 2;
-        const sy = ex.y - player.y + h / 2;
+        const sx = relX(ex.x) + w / 2;
+        const sy = relY(ex.y) + h / 2;
         ctx.fillStyle = "#10b981";
         ctx.fillRect(sx - 8, sy - 8, 16, 16);
         ctx.strokeStyle = "#a7f3d0";
@@ -2322,8 +3094,8 @@
       updateDrones(dt);
       for (let i = 0; i < drones.length; i++) {
         const d = drones[i];
-        const sx = d.x - player.x + w / 2;
-        const sy = d.y - player.y + h / 2;
+        const sx = relX(d.x) + w / 2;
+        const sy = relY(d.y) + h / 2;
         ctx.fillStyle = "#fb923c";
         ctx.beginPath();
         ctx.arc(sx, sy, 7, 0, Math.PI * 2);
@@ -2333,8 +3105,8 @@
         ctx.stroke();
       }
 
-      // Laser
-      updateAndDrawLaser(dt);
+      updateProjectilesAndLoot(dt, w, h);
+      updateAndDrawWeapons(dt);
 
       // Player ship or explorer
       ctx.save();
@@ -2362,7 +3134,6 @@
           ctx.fill();
         }
       } else {
-        // Explorer suit on planet surface
         ctx.fillStyle = "#38e8ff";
         ctx.beginPath();
         ctx.arc(0, 0, 11, 0, Math.PI * 2);
@@ -2370,7 +3141,6 @@
         ctx.strokeStyle = "#ffffff";
         ctx.lineWidth = 2.5;
         ctx.stroke();
-        // Helmet visor direction
         ctx.fillStyle = "#02101d";
         ctx.beginPath();
         ctx.arc(Math.cos(player.angle) * 5, Math.sin(player.angle) * 5, 4, 0, Math.PI * 2);
@@ -2383,8 +3153,8 @@
         const sw = scanWaves[i];
         sw.r += sw.maxR * 1.45 * dt;
         sw.life = Math.max(0, 1 - sw.r / sw.maxR);
-        const sx = sw.x - player.x + w / 2;
-        const sy = sw.y - player.y + h / 2;
+        const sx = relX(sw.x) + w / 2;
+        const sy = relY(sw.y) + h / 2;
         ctx.strokeStyle = "rgba(56, 232, 255, " + (sw.life * 0.8).toFixed(2) + ")";
         ctx.lineWidth = 3;
         ctx.beginPath();
@@ -2398,33 +3168,28 @@
         const p = particles[i];
         p.x += p.vx * (dt * 60);
         p.y += p.vy * (dt * 60);
+        if (mode === "surface") { p.x = World.wrapCoord(p.x); p.y = World.wrapCoord(p.y); }
         p.life -= dt;
-        if (p.life <= 0) {
-          particles.splice(i, 1);
-          continue;
-        }
+        if (p.life <= 0) { particles.splice(i, 1); continue; }
         ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
         ctx.fillStyle = p.color;
         ctx.beginPath();
-        ctx.arc(p.x - player.x + w / 2, p.y - player.y + h / 2, p.r, 0, Math.PI * 2);
+        ctx.arc(relX(p.x) + w / 2, relY(p.y) + h / 2, p.r, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.globalAlpha = 1;
 
-      // Floating pickup / discovery texts
+      // Floating texts
       for (let i = floatTexts.length - 1; i >= 0; i--) {
         const ft = floatTexts[i];
         ft.y -= 28 * dt;
         ft.life -= dt;
-        if (ft.life <= 0) {
-          floatTexts.splice(i, 1);
-          continue;
-        }
+        if (ft.life <= 0) { floatTexts.splice(i, 1); continue; }
         ctx.globalAlpha = Math.max(0, ft.life / ft.maxLife);
         ctx.fillStyle = ft.color;
         ctx.font = "800 13px sans-serif";
         ctx.textAlign = "center";
-        ctx.fillText(ft.text, ft.x - player.x + w / 2, ft.y - player.y + h / 2);
+        ctx.fillText(ft.text, relX(ft.x) + w / 2, relY(ft.y) + h / 2);
       }
       ctx.globalAlpha = 1;
       ctx.textAlign = "left";
@@ -2434,7 +3199,6 @@
 
     ctx.restore();
 
-    // Transition / warp flash overlay
     if (transitionFlash > 0) {
       ctx.fillStyle = "rgba(180, 240, 255, " + (transitionFlash * 0.55).toFixed(2) + ")";
       ctx.fillRect(0, 0, w, h);
@@ -2457,16 +3221,19 @@
 
   requestAnimationFrame(loop);
 
-  // Expose minimal debug/test handle for clean inspection
   window.__SPACE_GAME__ = {
     getState: function () { return state; },
     getMode: function () { return mode; },
     getPlayer: function () { return player; },
     getSystem: function () { return currentSystem; },
+    getSurface: function () { return surfaceData; },
+    getWeaponMode: function () { return weaponMode; },
     triggerScan: triggerScan,
     toggleLanding: toggleLanding,
     toggleInterior: toggleInterior,
+    toggleWeaponMode: toggleWeaponMode,
     openModal: openModal,
-    closeModal: closeModal
+    closeModal: closeModal,
+    acceptMission: acceptMission
   };
 })();

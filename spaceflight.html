@@ -3,20 +3,21 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">
-  <title>Space Colonizer V8.0 — Beyond the Rim</title>
+  <title>Space Colonizer V9.0 — Beyond the Rim</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='28' fill='%23081224' stroke='%2338e8ff' stroke-width='4'/%3E%3Cpolygon points='32,12 46,48 32,40 18,48' fill='%2338e8ff'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="./space-game.css">
 </head>
 <body>
 
   <canvas id="gameCanvas"></canvas>
+  <div id="damageVignette"></div>
 
   <!-- Top HUD -->
   <div id="hudTop">
     <div class="hud-group">
       <div class="hud-card system-badge">
         <div class="system-name" id="sysName">Solis Reach</div>
-        <div class="location-sub" id="locSub">Yellow G-Class · Deep Space</div>
+        <div class="location-sub" id="locSub">Yellow G-Class · Tier 1</div>
         <div class="bars-row">
           <div class="bar-wrap">SHD <div class="bar-track"><div class="bar-fill shield" id="shieldFill" style="width:100%"></div></div></div>
           <div class="bar-wrap">CRG <div class="bar-track"><div class="bar-fill cargo" id="cargoFill" style="width:40%"></div></div></div>
@@ -35,11 +36,23 @@
 
     <div class="hud-group">
       <button class="hud-btn" id="btnUpgrades">Upgrades <span class="kbd-hint">U</span></button>
+      <button class="hud-btn" id="btnMissions">Missions <span class="kbd-hint">B</span></button>
       <button class="hud-btn" id="btnGalaxy">Galaxy <span class="kbd-hint">M</span></button>
       <button class="hud-btn" id="btnLog">Log <span class="kbd-hint">L</span></button>
       <button class="hud-btn" id="btnInterior">Interior <span class="kbd-hint">I</span></button>
       <button class="hud-btn" id="btnMute">Audio</button>
       <button class="hud-btn" id="btnFS">Full</button>
+    </div>
+  </div>
+
+  <!-- Active Mission HUD Tracker -->
+  <div id="missionTracker" title="Click to open Station Mission Board">
+    <div class="mt-eyebrow">Active Mission</div>
+    <div class="mt-title" id="mtTitle">Pirate Bounty Contract</div>
+    <div class="mt-desc" id="mtDesc">Destroy hostile Pirate Raiders.</div>
+    <div class="mt-bar-row">
+      <div class="bar-track"><div class="bar-fill mission" id="mtFill" style="width:0%"></div></div>
+      <span id="mtProg">0/3</span>
     </div>
   </div>
 
@@ -58,6 +71,7 @@
   <!-- Bottom Action Dock -->
   <div id="actionDock">
     <button class="action-btn scan" id="btnScan">Scan <span class="kbd-hint">Q</span></button>
+    <button class="action-btn weapon" id="btnWeapon">Laser <span class="kbd-hint">R</span></button>
     <button class="action-btn boost" id="btnBoost">Boost <span class="kbd-hint">Shift</span></button>
     <button class="action-btn land" id="btnLand">Land <span class="kbd-hint">E</span></button>
   </div>
@@ -70,7 +84,7 @@
 
   <div id="joyAimBase">
     <div class="stick" id="aimStick"></div>
-    <div class="joy-label">Aim &amp; Mine</div>
+    <div class="joy-label">Aim &amp; Fire</div>
   </div>
 
   <!-- Modal System -->
@@ -88,19 +102,19 @@
   <!-- Launch Title Overlay -->
   <div id="titleOverlay">
     <div class="title-box">
-      <div class="title-eyebrow">Aethelred-01 Expedition · V8.0</div>
+      <div class="title-eyebrow">Aethelred-01 Expedition · V9.0</div>
       <h1 class="title-main">SPACE COLONIZER</h1>
-      <p class="title-sub">Explore procedural star systems, scan uncharted worlds and alien flora, mine rare minerals, upgrade your ship, and warp beyond the rim.</p>
+      <p class="title-sub">Explore procedural star systems, battle Space Pirates &amp; Planetary Sentinels, complete Station Missions, and discover wrap-around alien worlds.</p>
       <div class="title-features">
-        <div class="tf-item"><b>Procedural Galaxy</b>Multi-system star map, 6 planet biomes, moons, rings, stations &amp; singularities.</div>
-        <div class="tf-item"><b>Scan &amp; Discover</b>Pulse-scan worlds, alien flora, minerals &amp; ancient monoliths for Units.</div>
-        <div class="tf-item"><b>Mine &amp; Upgrade</b>Harvest Fe, C, Co &amp; Au, deploy extractors &amp; drones, upgrade ship &amp; suit.</div>
-        <div class="tf-item"><b>Ship Interior</b>Step inside Aethelred-01 to access Bridge, Engine &amp; Cargo terminals.</div>
+        <div class="tf-item"><b>Pirates &amp; Sentinels</b>Switch between Mining Laser &amp; Pulse Cannon, destroy raiders &amp; grab loot crates.</div>
+        <div class="tf-item"><b>Station Missions</b>Take survey, bounty &amp; extraction contracts with a live HUD mission tracker.</div>
+        <div class="tf-item"><b>Wrap-Around Worlds</b>Seamless planetary circumferences, dynamic biome weather &amp; Crashed Freighters.</div>
+        <div class="tf-item"><b>Upgrade &amp; Warp</b>Level up 6 ship/suit systems, deploy drones, walk your ship interior &amp; warp galaxies.</div>
       </div>
       <button class="launch-btn" id="launchBtn">Launch Expedition</button>
       <div class="controls-note">
-        Desktop: WASD / Arrows to fly · Mouse + Click to mine · Q Scan · E Land/Interact · Shift Boost · U/M/L/I Menus<br>
-        Mobile: Left stick Move · Right stick Aim &amp; Mine · Tap Scan / Boost / Land
+        Desktop: WASD/Arrows move · Mouse + Click fire · R Laser/Pulse · Q Scan · E Land/Interact · B Missions · U/M/L/I Menus<br>
+        Mobile: Left stick Move · Right stick Aim &amp; Fire · Tap Scan / Laser-Pulse / Boost / Land
       </div>
     </div>
   </div>

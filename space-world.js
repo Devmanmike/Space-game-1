@@ -1,5 +1,24 @@
-/* Space Colonizer V8.0 — Procedural Galaxy, Star Systems & Planet Biomes */
+/* Space Colonizer V9.0 — Procedural Galaxy, Star Systems, Biomes, Enemies & Missions */
 window.SpaceWorld = (function () {
+  const SURF_SIZE = 2800; // Planetary wrap-around circumference [-1400, 1400)
+
+  function wrapCoord(v, size) {
+    const s = size || SURF_SIZE;
+    const half = s / 2;
+    let r = (v + half) % s;
+    if (r < 0) r += s;
+    return r - half;
+  }
+
+  function wrapDelta(target, origin, size) {
+    const s = size || SURF_SIZE;
+    const half = s / 2;
+    let d = target - origin;
+    if (d > half) d -= s;
+    if (d < -half) d += s;
+    return d;
+  }
+
   function mulberry32(seed) {
     let a = seed >>> 0;
     return function () {
@@ -24,12 +43,14 @@ window.SpaceWorld = (function () {
     lush: {
       id: "lush",
       label: "Paradise",
+      weatherKind: "fireflies",
+      weatherName: "Luminous Rain",
       planetColors: ["#2563eb", "#10b981", "#22c55e"],
       atmo: "rgba(56, 232, 255, 0.36)",
       ground: "#112b20",
       groundPatch: "#183d2c",
       poolColor: "#1d6fa5",
-      particleColor: "rgba(110, 255, 190, 0.55)",
+      particleColor: "rgba(134, 255, 198, 0.65)",
       floraColors: ["#34d399", "#2dd4bf", "#a3e635"],
       mineralColors: ["#64748b", "#38bdf8", "#fbbf24"],
       primaryRes: "carbon",
@@ -40,12 +61,14 @@ window.SpaceWorld = (function () {
     frozen: {
       id: "frozen",
       label: "Glacial",
+      weatherKind: "snow",
+      weatherName: "Snow Flurries",
       planetColors: ["#7dd3fc", "#bae6fd", "#38bdf8"],
       atmo: "rgba(186, 230, 253, 0.42)",
       ground: "#112233",
       groundPatch: "#19324a",
       poolColor: "#38bdf8",
-      particleColor: "rgba(224, 242, 254, 0.7)",
+      particleColor: "rgba(224, 242, 254, 0.78)",
       floraColors: ["#67e8f9", "#a5f3fc", "#818cf8"],
       mineralColors: ["#93c5fd", "#38e8ff", "#e0f2fe"],
       primaryRes: "cobalt",
@@ -56,12 +79,14 @@ window.SpaceWorld = (function () {
     desert: {
       id: "desert",
       label: "Arid",
+      weatherKind: "sand",
+      weatherName: "Sand Gusts",
       planetColors: ["#d97706", "#f59e0b", "#b45309"],
       atmo: "rgba(251, 191, 36, 0.34)",
       ground: "#2b1d10",
       groundPatch: "#3b2715",
       poolColor: "#92400e",
-      particleColor: "rgba(253, 224, 71, 0.45)",
+      particleColor: "rgba(253, 214, 110, 0.55)",
       floraColors: ["#84cc16", "#eab308", "#fb923c"],
       mineralColors: ["#d97706", "#a8a29e", "#fde047"],
       primaryRes: "ferrite",
@@ -72,12 +97,14 @@ window.SpaceWorld = (function () {
     volcanic: {
       id: "volcanic",
       label: "Scorched",
+      weatherKind: "ash",
+      weatherName: "Ember Ash",
       planetColors: ["#dc2626", "#ea580c", "#7f1d1d"],
       atmo: "rgba(251, 113, 133, 0.4)",
       ground: "#1d1012",
       groundPatch: "#2d1619",
       poolColor: "#f97316",
-      particleColor: "rgba(251, 146, 60, 0.7)",
+      particleColor: "rgba(251, 146, 60, 0.78)",
       floraColors: ["#fb923c", "#f43f5e", "#facc15"],
       mineralColors: ["#57534e", "#fbbf24", "#f97316"],
       primaryRes: "gold",
@@ -88,12 +115,14 @@ window.SpaceWorld = (function () {
     toxic: {
       id: "toxic",
       label: "Fungal",
+      weatherKind: "spores",
+      weatherName: "Glowing Spores",
       planetColors: ["#65a30d", "#84cc16", "#4d7c0f"],
       atmo: "rgba(163, 230, 53, 0.36)",
       ground: "#162111",
       groundPatch: "#203018",
       poolColor: "#84cc16",
-      particleColor: "rgba(190, 242, 100, 0.6)",
+      particleColor: "rgba(190, 242, 100, 0.68)",
       floraColors: ["#a3e635", "#4ade80", "#c084fc"],
       mineralColors: ["#84cc16", "#38bdf8", "#a8a29e"],
       primaryRes: "carbon",
@@ -104,12 +133,14 @@ window.SpaceWorld = (function () {
     exotic: {
       id: "exotic",
       label: "Anomalous",
+      weatherKind: "glitch",
+      weatherName: "Phase Static",
       planetColors: ["#7c3aed", "#a855f7", "#3b82f6"],
       atmo: "rgba(167, 139, 250, 0.45)",
       ground: "#161029",
       groundPatch: "#22183f",
       poolColor: "#8b5cf6",
-      particleColor: "rgba(196, 181, 253, 0.65)",
+      particleColor: "rgba(196, 181, 253, 0.72)",
       floraColors: ["#c084fc", "#38e8ff", "#f472b6"],
       mineralColors: ["#fde047", "#a78bfa", "#38e8ff"],
       primaryRes: "gold",
@@ -138,14 +169,14 @@ window.SpaceWorld = (function () {
   ];
 
   const PRESET_SYSTEMS = [
-    { id: "sys-0", name: "Solis Reach", gx: 0, gy: 0, seed: 104729, starClass: 0 },
-    { id: "sys-1", name: "Vespera Drift", gx: 1.1, gy: -0.7, seed: 229183, starClass: 1 },
-    { id: "sys-2", name: "Kaelen Rift", gx: -1.3, gy: 0.9, seed: 391847, starClass: 2 },
-    { id: "sys-3", name: "Onyx Halo", gx: 2.2, gy: 1.2, seed: 512903, starClass: 3 },
-    { id: "sys-4", name: "Aurelia Core", gx: -2.4, gy: -1.5, seed: 684211, starClass: 4 },
-    { id: "sys-5", name: "Nyx Expanse", gx: 3.4, gy: -1.8, seed: 842917, starClass: 4 },
-    { id: "sys-6", name: "Helios Verge", gx: -0.6, gy: -2.6, seed: 951273, starClass: 0 },
-    { id: "sys-7", name: "Cygnus Veil", gx: 1.8, gy: 2.9, seed: 731829, starClass: 1 }
+    { id: "sys-0", name: "Solis Reach", gx: 0, gy: 0, seed: 104729, starClass: 0, tier: 1 },
+    { id: "sys-1", name: "Vespera Drift", gx: 1.1, gy: -0.7, seed: 229183, starClass: 1, tier: 2 },
+    { id: "sys-2", name: "Kaelen Rift", gx: -1.3, gy: 0.9, seed: 391847, starClass: 2, tier: 2 },
+    { id: "sys-3", name: "Onyx Halo", gx: 2.2, gy: 1.2, seed: 512903, starClass: 3, tier: 3 },
+    { id: "sys-4", name: "Aurelia Core", gx: -2.4, gy: -1.5, seed: 684211, starClass: 4, tier: 3 },
+    { id: "sys-5", name: "Nyx Expanse", gx: 3.4, gy: -1.8, seed: 842917, starClass: 4, tier: 4 },
+    { id: "sys-6", name: "Helios Verge", gx: -0.6, gy: -2.6, seed: 951273, starClass: 0, tier: 3 },
+    { id: "sys-7", name: "Cygnus Veil", gx: 1.8, gy: 2.9, seed: 731829, starClass: 1, tier: 4 }
   ];
 
   const SYLLABLES_A = ["Sol", "Ver", "Kae", "Ony", "Aur", "Nyx", "Zeph", "Thal", "Or", "Cyg", "Vex", "Lyr", "Ery", "Dra"];
@@ -173,7 +204,8 @@ window.SpaceWorld = (function () {
       gx: +(Math.cos(angle) * dist).toFixed(2),
       gy: +(Math.sin(angle) * dist).toFixed(2),
       seed: Math.floor(rng() * 1e9),
-      starClass: Math.floor(rng() * STAR_CLASSES.length)
+      starClass: Math.floor(rng() * STAR_CLASSES.length),
+      tier: Math.min(5, 3 + Math.floor((index - PRESET_SYSTEMS.length) / 2))
     };
   }
 
@@ -186,9 +218,56 @@ window.SpaceWorld = (function () {
     return list;
   }
 
+  function generateSystemMissions(sysMeta) {
+    const rng = mulberry32(sysMeta.seed ^ 0x51a7b3);
+    const tier = sysMeta.tier || 1;
+    const scanGoal = 3 + Math.floor(rng() * 3);
+    const pirateGoal = 2 + Math.min(3, tier);
+    const mineRes = rng() > 0.45 ? "cobalt" : "gold";
+    const mineGoal = mineRes === "gold" ? 12 + tier * 5 : 22 + tier * 8;
+
+    return [
+      {
+        id: sysMeta.id + "-m-scan",
+        systemId: sysMeta.id,
+        type: "scan",
+        title: "Xenobiology Survey",
+        desc: "Pulse-scan " + scanGoal + " uncharted worlds, flora, or minerals.",
+        goal: scanGoal,
+        rewardUnits: 320 + tier * 110,
+        rewardWarp: 1,
+        rewardRes: null
+      },
+      {
+        id: sysMeta.id + "-m-pirates",
+        systemId: sysMeta.id,
+        type: "pirates",
+        title: "Pirate Bounty Contract",
+        desc: "Destroy " + pirateGoal + " hostile Pirate Raiders in space.",
+        goal: pirateGoal,
+        rewardUnits: 420 + tier * 150,
+        rewardWarp: 0,
+        rewardRes: { gold: 8 + tier * 3 }
+      },
+      {
+        id: sysMeta.id + "-m-mine",
+        systemId: sysMeta.id,
+        type: "mine",
+        resType: mineRes,
+        title: (mineRes === "gold" ? "Gold" : "Cobalt") + " Extraction Order",
+        desc: "Mine " + mineGoal + " " + (mineRes === "gold" ? "Gold (Au)" : "Cobalt (Co)") + " from asteroids or planet surfaces.",
+        goal: mineGoal,
+        rewardUnits: 360 + tier * 120,
+        rewardWarp: 0,
+        rewardRes: { cobalt: 12 + tier * 4 }
+      }
+    ];
+  }
+
   function generateSystem(sysMeta) {
     const rng = mulberry32(sysMeta.seed);
     const star = STAR_CLASSES[sysMeta.starClass % STAR_CLASSES.length];
+    const tier = sysMeta.tier || 1;
     const planetCount = sysMeta.id === "sys-0" ? 5 : 4 + Math.floor(rng() * 3);
     const planets = [];
 
@@ -283,12 +362,41 @@ window.SpaceWorld = (function () {
       });
     }
 
+    // Space Pirate Raiders patrolling asteroid belts & outer lanes
+    const pirates = [];
+    const pirateCount = 3 + Math.min(4, tier);
+    for (let i = 0; i < pirateCount; i++) {
+      const pa = (i / pirateCount) * Math.PI * 2 + rng() * 0.6;
+      const pd = 950 + rng() * 1700;
+      const hp = 55 + tier * 24;
+      pirates.push({
+        id: sysMeta.id + "-pir-" + i,
+        name: tier >= 3 ? "Crimson Corsair" : "Pirate Raider",
+        x: Math.round(Math.cos(pa) * pd),
+        y: Math.round(Math.sin(pa) * pd),
+        homeX: Math.round(Math.cos(pa) * pd),
+        homeY: Math.round(Math.sin(pa) * pd),
+        vx: 0,
+        vy: 0,
+        angle: rng() * Math.PI * 2,
+        r: 20,
+        hp: hp,
+        maxHp: hp,
+        tier: tier,
+        fireCd: 1.0 + rng() * 1.2,
+        telegraph: 0,
+        alert: false
+      });
+    }
+
     return {
       meta: sysMeta,
       star: star,
       planets: planets,
       station: station,
-      blackholes: blackholes
+      blackholes: blackholes,
+      pirates: pirates,
+      missions: generateSystemMissions(sysMeta)
     };
   }
 
@@ -298,33 +406,34 @@ window.SpaceWorld = (function () {
     const patches = [];
     const pools = [];
     const props = [];
+    const sentinels = [];
 
-    for (let i = 0; i < 38; i++) {
+    for (let i = 0; i < 36; i++) {
       patches.push({
-        x: (rng() - 0.5) * 3200,
-        y: (rng() - 0.5) * 3200,
-        rx: 90 + rng() * 180,
-        ry: 60 + rng() * 130,
+        x: (rng() - 0.5) * SURF_SIZE,
+        y: (rng() - 0.5) * SURF_SIZE,
+        rx: 90 + rng() * 170,
+        ry: 60 + rng() * 120,
         rot: rng() * Math.PI
       });
     }
 
-    for (let i = 0; i < 12; i++) {
-      const px = (rng() - 0.5) * 2800;
-      const py = (rng() - 0.5) * 2800;
+    for (let i = 0; i < 11; i++) {
+      const px = (rng() - 0.5) * (SURF_SIZE - 260);
+      const py = (rng() - 0.5) * (SURF_SIZE - 260);
       if (Math.hypot(px, py) < 220) continue;
       pools.push({
         x: px,
         y: py,
-        rx: 65 + rng() * 110,
-        ry: 45 + rng() * 85,
+        rx: 65 + rng() * 105,
+        ry: 45 + rng() * 80,
         rot: rng() * Math.PI
       });
     }
 
-    for (let i = 0; i < 26; i++) {
-      const x = (rng() - 0.5) * 2700;
-      const y = (rng() - 0.5) * 2700;
+    for (let i = 0; i < 28; i++) {
+      const x = (rng() - 0.5) * (SURF_SIZE - 140);
+      const y = (rng() - 0.5) * (SURF_SIZE - 140);
       if (Math.hypot(x, y) < 150) continue;
       const speciesIdx = Math.floor(rng() * biome.floraNames.length);
       props.push({
@@ -346,8 +455,8 @@ window.SpaceWorld = (function () {
     }
 
     for (let i = 0; i < 30; i++) {
-      const x = (rng() - 0.5) * 2700;
-      const y = (rng() - 0.5) * 2700;
+      const x = (rng() - 0.5) * (SURF_SIZE - 140);
+      const y = (rng() - 0.5) * (SURF_SIZE - 140);
       if (Math.hypot(x, y) < 140) continue;
       const mIdx = Math.floor(rng() * biome.mineralNames.length);
       const rareRoll = rng();
@@ -370,18 +479,21 @@ window.SpaceWorld = (function () {
       });
     }
 
+    // 2–3 Ancient Monoliths / Artifacts
     const artCount = 2 + (rng() > 0.5 ? 1 : 0);
     for (let i = 0; i < artCount; i++) {
       const angle = (i / artCount) * Math.PI * 2 + rng() * 0.9;
-      const dist = 420 + rng() * 620;
+      const dist = 420 + rng() * 560;
+      const ax = wrapCoord(Math.cos(angle) * dist);
+      const ay = wrapCoord(Math.sin(angle) * dist);
       props.push({
         id: body.id + "-a-" + i,
         kind: "artifact",
         speciesKey: body.id + "-art-" + i,
         name: i === 0 ? "Ancient Monolith" : "Aethelred Beacon",
         lore: ARTIFACT_LORE[Math.floor(rng() * ARTIFACT_LORE.length)],
-        x: Math.cos(angle) * dist,
-        y: Math.sin(angle) * dist,
+        x: ax,
+        y: ay,
         r: 28,
         hp: 9999,
         maxHp: 9999,
@@ -391,18 +503,81 @@ window.SpaceWorld = (function () {
         scanUnits: 320,
         claimed: false
       });
+
+      // Spawn a Planetary Sentinel patrolling near each Monolith
+      sentinels.push({
+        id: body.id + "-sent-" + i,
+        name: "Planetary Sentinel",
+        x: wrapCoord(ax + 95),
+        y: wrapCoord(ay + 50),
+        homeX: ax,
+        homeY: ay,
+        angle: rng() * Math.PI * 2,
+        r: 17,
+        hp: 60,
+        maxHp: 60,
+        alert: false,
+        fireCd: 1.2,
+        telegraph: 0
+      });
     }
 
-    return { patches: patches, pools: pools, props: props };
+    // 2 Crashed Freighters / Tech Drop Pods
+    for (let i = 0; i < 2; i++) {
+      const angle = i * Math.PI + 0.7 + rng() * 0.7;
+      const dist = 540 + rng() * 520;
+      const fx = wrapCoord(Math.cos(angle) * dist);
+      const fy = wrapCoord(Math.sin(angle) * dist);
+      props.push({
+        id: body.id + "-fr-" + i,
+        kind: "freighter",
+        speciesKey: body.id + "-fr-" + i,
+        name: i === 0 ? "Crashed Freighter" : "Tech Drop Pod",
+        x: fx,
+        y: fy,
+        r: i === 0 ? 34 : 24,
+        hp: 9999,
+        maxHp: 9999,
+        color: "#fb923c",
+        resource: i === 0 ? "cobalt" : "gold",
+        yieldAmt: i === 0 ? 18 : 10,
+        warpBonus: i === 0 ? 1 : 0,
+        scanUnits: 260
+      });
+
+      if (i === 0) {
+        sentinels.push({
+          id: body.id + "-sent-fr-" + i,
+          name: "Sentinel Drone",
+          x: wrapCoord(fx - 90),
+          y: wrapCoord(fy + 60),
+          homeX: fx,
+          homeY: fy,
+          angle: rng() * Math.PI * 2,
+          r: 16,
+          hp: 55,
+          maxHp: 55,
+          alert: false,
+          fireCd: 1.4,
+          telegraph: 0
+        });
+      }
+    }
+
+    return { patches: patches, pools: pools, props: props, sentinels: sentinels };
   }
 
   return {
+    SURF_SIZE: SURF_SIZE,
+    wrapCoord: wrapCoord,
+    wrapDelta: wrapDelta,
     BIOMES: BIOMES,
     STAR_CLASSES: STAR_CLASSES,
     mulberry32: mulberry32,
     hashStr: hashStr,
     getGalaxySystems: getGalaxySystems,
     generateSystem: generateSystem,
+    generateSystemMissions: generateSystemMissions,
     generatePlanetSurface: generatePlanetSurface
   };
 })();
